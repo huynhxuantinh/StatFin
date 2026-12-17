@@ -8,6 +8,7 @@ try {
     $lock=(Resolve-Path packaging/win-x64.lock.json).Path
     dotnet publish sensors/CpuTemperature.csproj -c Release -r win-x64 --self-contained true "-p:NuGetLockFilePath=$lock" -p:RestoreLockedMode=true -p:DebugType=None -p:DebugSymbols=false -o "$out\sensors"
     & "$PSScriptRoot\wordmark.ps1"
+    Copy-Item packaging\wallpapers "$out\wallpapers" -Recurse -Force
     cargo build --locked --release --bin overlay
     Copy-Item target/release/overlay.exe "$out\StatFin.exe"
     & $iscc /Qp packaging\sensors.iss

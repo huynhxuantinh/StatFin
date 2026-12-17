@@ -84,6 +84,7 @@ pub(crate) fn layout(mask: u16) -> ([i32; 6], i32, i32) {
     (widths, width, height)
 }
 
+#[derive(Clone)]
 pub struct Frame {
     pub width: i32,
     pub height: i32,
@@ -94,9 +95,7 @@ pub fn load_font() -> io::Result<FontVec> {
     let dir = PathBuf::from(std::env::var_os("SystemRoot").unwrap_or_else(|| r"C:\Windows".into()))
         .join("Fonts");
     for name in ["segoeuisb.ttf", "segoeuib.ttf", "arialbd.ttf"] {
-        if let Ok(bytes) = std::fs::read(dir.join(name))
-            && let Ok(font) = FontVec::try_from_vec(bytes)
-        {
+        if let Some(font) = load_named_font_from(&dir, name) {
             return Ok(font);
         }
     }
@@ -104,6 +103,17 @@ pub fn load_font() -> io::Result<FontVec> {
         io::ErrorKind::NotFound,
         "Không tìm thấy phông chữ Windows",
     ))
+}
+
+fn load_named_font(name: &str) -> Option<FontVec> {
+    let dir =
+        PathBuf::from(std::env::var_os("SystemRoot").unwrap_or_else(|| r"C:\\Windows".into()))
+            .join("Fonts");
+    load_named_font_from(&dir, name)
+}
+fn load_named_font_from(dir: &std::path::Path, name: &str) -> Option<FontVec> {
+    let bytes = std::fs::read(dir.join(name)).ok()?;
+    FontVec::try_from_vec(bytes).ok()
 }
 
 // Premultiplied BGRA for UpdateLayeredWindow, in native little-endian order.
@@ -118,6 +128,9 @@ pub(crate) fn blend(dst: &mut u32, color: u32, alpha: u32) {
 
 pub(crate) struct Canvas<'a> {
     font: &'a FontVec,
+    alternate: Option<FontVec>,
+    light: bool,
+    accent: u32,
     scale: f32,
     width: i32,
     height: i32,
@@ -125,9 +138,25 @@ pub(crate) struct Canvas<'a> {
 }
 
 impl Canvas<'_> {
-    pub(crate) fn new(font: &FontVec, scale: f32, width: i32, height: i32) -> Canvas<'_> {
+    pub(crate) fn themed(
+        font: &FontVec,
+        scale: f32,
+        width: i32,
+        height: i32,
+        light: bool,
+        accent: u32,
+        index: usize,
+    ) -> Canvas<'_> {
+        let alternate = match index {
+            1 => load_named_font("arialbd.ttf"),
+            2 => load_named_font("georgiab.ttf"),
+            _ => None,
+        };
         Canvas {
             font,
+            alternate,
+            light,
+            accent,
             scale,
             width,
             height,
@@ -149,7 +178,22 @@ impl Canvas<'_> {
     }
     // A negative anchor right-aligns a value so changing digits do not shift columns.
     pub(crate) fn text(&mut self, text: &str, anchor: i32, baseline: i32, size: f32, color: u32) {
-        let scaled = self.font.as_scaled(size * self.scale);
+        let font = self.alternate.as_ref().unwrap_or(self.font);
+        let color = if self.light {
+            match color {
+                0xf1f5fb | 0xf7faff => 0x202733,
+                0xc0cbda => 0x586273,
+                0xa4b2c6 => 0x586273,
+                0x65ebc0 => self.accent,
+                0x092c25 => 0xf8fafc,
+                _ => color,
+            }
+        } else if color == 0x65ebc0 {
+            self.accent
+        } else {
+            color
+        };
+        let scaled = font.as_scaled(size * self.scale);
         let mut x = anchor.unsigned_abs() as f32 * self.scale;
         if anchor < 0 {
             x -= text
@@ -162,7 +206,7 @@ impl Canvas<'_> {
             let mut glyph = scaled.scaled_glyph(ch);
             glyph.position = point(x, y);
             x += scaled.h_advance(glyph.id);
-            let Some(outline) = self.font.outline_glyph(glyph) else {
+            let Some(outline) = font.outline_glyph(glyph) else {
                 continue;
             };
             let bounds = outline.px_bounds();
@@ -248,6 +292,9 @@ pub fn render(
     let height = (logical_height as f32 * scale).round() as i32;
     let mut canvas = Canvas {
         font,
+        alternate: None,
+        light: false,
+        accent: 0x65ebc0,
         scale,
         width,
         height,

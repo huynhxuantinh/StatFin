@@ -1,7 +1,7 @@
 [Setup]
 AppId=HardwareMonitor.Rust.Local
 AppName=StatFin
-AppVersion=0.4.0
+AppVersion=0.5.3
 DefaultDirName={code:DefaultFolder}
 PrivilegesRequired=lowest
 ArchitecturesAllowed=x64compatible
@@ -23,6 +23,7 @@ Name: "autostart"; Description: "Show the overlay when I sign in to Windows"
 [Files]
 Source: "..\target\packaging\StatFin.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\target\packaging\StatFin-Sensors.exe"; DestDir: "{app}"; Flags: ignoreversion
+Source: "..\target\packaging\wallpapers\*"; DestDir: "{app}\wallpapers"; Flags: recursesubdirs ignoreversion
 
 [InstallDelete]
 Type: files; Name: "{userprograms}\Hardware Monitor.lnk"; Check: LegacyInstall

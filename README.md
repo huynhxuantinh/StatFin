@@ -14,6 +14,12 @@ Mỗi lần mở, app yêu cầu tác vụ **Hardware Monitor - CPU** đọc c�
 
 Để tạo lại bộ cài, dùng PowerShell 7 chạy `.\tools\package.ps1` với Rust, Windows SDK, .NET SDK 10 và Inno Setup 7 (ISCC.exe trong PATH hoặc `target\packaging\inno`). Tệp xuất là `target\packaging\StatFin-Setup-x64.exe`.
 
+## Giao diện
+
+Trong **Giao diện**, chọn một trong ba nền có sẵn hoặc **Chọn ảnh từ máy** (JPG, PNG, WebP, BMP). StatFin căn giữa và cắt phần thừa để ảnh phủ cửa sổ. Có thể chỉnh độ tối của nền và độ đậm của thẻ độc lập. **Về mặc định** khôi phục giao diện ban đầu.
+
+App lưu đường dẫn ảnh trong `statfin-theme.txt` cạnh tệp chạy. Nếu đổi tên hoặc di chuyển ảnh, hãy chọn lại. Nền chỉ áp dụng cho cửa sổ chính. Bảng nổi vẫn trong suốt.
+
 ## Cửa sổ chính và bảng nổi
 
 Khi chạy từ mã nguồn, mở `target\release\overlay.exe` để xem cửa sổ StatFin trên thanh tác vụ. Các ô cập nhật mỗi giây. Nhấp vào từng ô để chọn thông số hiện trên bảng nổi. Dấu tích cho biết chỉ số đang bật. Bên phải là bản xem trước, tự thu nhỏ nếu bảng vượt quá khung. Các thanh màu hiển thị mức sử dụng CPU, GPU, RAM và VRAM. Nút **Hiện tất cả** chọn lại cả 12 chỉ số.
@@ -99,3 +105,9 @@ Xem [kết quả đo](BENCHMARK.md). Sau khi biên dịch bản release, chạy 
 .\tools\measure.ps1 -Seconds 30 -NoCpuTemp -Csv target/without-temperature.csv
 .\tools\measure.ps1 -Seconds 25 -NoCpuTemp -GpuPollMs 25 -Csv target/fast-reference.csv
 ```
+
+## Thư viện hình nền
+
+Trang Giao diện có sẵn 10 ảnh từ D:\\download lúc đóng gói, chia thành các thẻ có ảnh xem trước. Lọc theo Anime & art, phong cảnh hoặc ATK Gear rồi nhấp thẻ để áp dụng. Nút Nhập ảnh mở bộ chọn ảnh riêng. Bản cài lưu mười ảnh cùng StatFin.exe trong thư mục wallpapers.
+
+Trong mục Giao diện, chọn thẻ Giao diện để đổi chế độ sáng, tối hoặc theo Windows, màu chủ đề và phông chữ. Lựa chọn được lưu tự động trên máy.
