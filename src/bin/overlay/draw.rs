@@ -1,0 +1,405 @@
+use ab_glyph::{Font, FontVec, ScaleFont, point};
+use hardware_monitor::{MemorySample, Snapshot};
+use std::{io, path::PathBuf};
+
+pub const WIDTH: i32 = 335;
+pub const HEIGHT: i32 = 172;
+const LABELS: [&str; 6] = ["CPU", "GPU", "RAM", "VRAM", "BAT", "RPM"];
+pub const COLORS: [u32; 6] = [0x70ddff, 0x75f2ad, 0xffd17d, 0xd4b2ff, 0x66ebc0, 0xffaa85];
+
+pub const ITEMS: [&str; 12] = [
+    "CPU · Mức sử dụng (%)",
+    "CPU · Nhiệt độ (°C)",
+    "CPU · Xung nhịp (GHz)",
+    "CPU · Công suất (W)",
+    "GPU · Mức sử dụng (%)",
+    "GPU · Nhiệt độ (°C)",
+    "GPU · Công suất (W)",
+    "RAM · Đang dùng / Tổng",
+    "VRAM · Đang dùng / Tổng",
+    "Pin · Sạc / xả (W)",
+    "Quạt CPU (RPM)",
+    "Quạt GPU (RPM)",
+];
+pub const ALL: u16 = (1 << ITEMS.len()) - 1;
+const GROUPS: [std::ops::Range<usize>; 6] = [0..4, 4..7, 7..8, 8..9, 9..10, 10..12];
+const SPANS: [i32; 12] = [48, 60, 79, 71, 48, 60, 71, 140, 140, 124, 117, 117];
+
+fn memory(sample: Option<&MemorySample>) -> String {
+    let Some(sample) = sample else {
+        return "-- / -- GB".into();
+    };
+    let (used, total) = sample.gib_strings();
+    format!("{used} / {total} GB")
+}
+
+pub(crate) fn values(s: &Snapshot) -> [String; 12] {
+    [
+        s.cpu
+            .usage_percent
+            .map_or_else(|| "--%".into(), |p| format!("{p:.0}%")),
+        s.cpu
+            .temperature_c
+            .map_or_else(|| "--°C".into(), |t| format!("{t:.0}°C")),
+        s.cpu
+            .ghz
+            .map_or_else(|| "-- GHz".into(), |f| format!("{f:.2} GHz")),
+        s.cpu
+            .power_w
+            .map_or_else(|| "-- W".into(), |w| format!("{w:.1} W")),
+        s.gpu
+            .usage_percent
+            .map_or_else(|| "--%".into(), |p| format!("{p}%")),
+        s.gpu
+            .temperature_c
+            .map_or_else(|| "--°C".into(), |t| format!("{t}°C")),
+        s.gpu
+            .power_w
+            .map_or_else(|| "-- W".into(), |w| format!("{w:.1} W")),
+        memory(s.ram.as_ref()),
+        memory(s.gpu.vram.as_ref()),
+        match s.laptop.battery_w {
+            Some(w) if w.abs() < 0.05 => "0 W".into(),
+            Some(w) => format!("{w:+.1} W"),
+            None => "-- W".into(),
+        },
+        s.laptop
+            .cpu_rpm
+            .map_or_else(|| "-- RPM".into(), |rpm| format!("{rpm} RPM")),
+        s.laptop
+            .gpu_rpm
+            .map_or_else(|| "-- RPM".into(), |rpm| format!("{rpm} RPM")),
+    ]
+}
+
+pub(crate) fn layout(mask: u16) -> ([i32; 6], i32, i32) {
+    let widths = GROUPS.map(|range| {
+        range
+            .filter(|i| mask & (1 << i) != 0)
+            .map(|i| SPANS[i])
+            .sum::<i32>()
+    });
+    let width = 77 + widths.iter().max().copied().unwrap_or(0);
+    let height = 16 + 26 * widths.iter().filter(|&&w| w > 0).count() as i32;
+    (widths, width, height)
+}
+
+pub struct Frame {
+    pub width: i32,
+    pub height: i32,
+    pub pixels: Vec<u32>,
+}
+
+pub fn load_font() -> io::Result<FontVec> {
+    let dir = PathBuf::from(std::env::var_os("SystemRoot").unwrap_or_else(|| r"C:\Windows".into()))
+        .join("Fonts");
+    for name in ["segoeuisb.ttf", "segoeuib.ttf", "arialbd.ttf"] {
+        if let Ok(bytes) = std::fs::read(dir.join(name))
+            && let Ok(font) = FontVec::try_from_vec(bytes)
+        {
+            return Ok(font);
+        }
+    }
+    Err(io::Error::new(
+        io::ErrorKind::NotFound,
+        "Không tìm thấy phông chữ Windows",
+    ))
+}
+
+// Premultiplied BGRA for UpdateLayeredWindow, in native little-endian order.
+pub(crate) fn blend(dst: &mut u32, color: u32, alpha: u32) {
+    let keep = 255 - alpha;
+    let mix = |shift: u32| {
+        (((color >> shift) & 255) * alpha + ((*dst >> shift) & 255) * keep + 127) / 255
+    };
+    let a = alpha + ((*dst >> 24) * keep + 127) / 255;
+    *dst = (a << 24) | (mix(16) << 16) | (mix(8) << 8) | mix(0);
+}
+
+pub(crate) struct Canvas<'a> {
+    font: &'a FontVec,
+    scale: f32,
+    width: i32,
+    height: i32,
+    ink: Vec<u32>,
+}
+
+impl Canvas<'_> {
+    pub(crate) fn new(font: &FontVec, scale: f32, width: i32, height: i32) -> Canvas<'_> {
+        Canvas {
+            font,
+            scale,
+            width,
+            height,
+            ink: vec![0; (width * height) as usize],
+        }
+    }
+
+    pub(crate) fn into_opaque(self, mut pixels: Vec<u32>) -> Frame {
+        for (dst, ink) in pixels.iter_mut().zip(self.ink) {
+            if ink >> 24 != 0 {
+                blend(dst, ink, ink >> 24);
+            }
+        }
+        Frame {
+            width: self.width,
+            height: self.height,
+            pixels,
+        }
+    }
+    // A negative anchor right-aligns a value so changing digits do not shift columns.
+    pub(crate) fn text(&mut self, text: &str, anchor: i32, baseline: i32, size: f32, color: u32) {
+        let scaled = self.font.as_scaled(size * self.scale);
+        let mut x = anchor.unsigned_abs() as f32 * self.scale;
+        if anchor < 0 {
+            x -= text
+                .chars()
+                .map(|ch| scaled.h_advance(scaled.glyph_id(ch)))
+                .sum::<f32>();
+        }
+        let y = (baseline as f32 * self.scale).round();
+        for ch in text.chars() {
+            let mut glyph = scaled.scaled_glyph(ch);
+            glyph.position = point(x, y);
+            x += scaled.h_advance(glyph.id);
+            let Some(outline) = self.font.outline_glyph(glyph) else {
+                continue;
+            };
+            let bounds = outline.px_bounds();
+            outline.draw(|dx, dy, coverage| {
+                let px = bounds.min.x as i32 + dx as i32;
+                let py = bounds.min.y as i32 + dy as i32;
+                if (0..self.width).contains(&px) && (0..self.height).contains(&py) {
+                    self.ink[(py * self.width + px) as usize] =
+                        ((coverage * 255.0).round() as u32) << 24 | color;
+                }
+            });
+        }
+    }
+
+    fn finish(self, locked: bool) -> Frame {
+        let mut pixels = vec![0; self.ink.len()];
+        let radius = (self.scale * 1.2).round().max(1.0) as i32;
+        let corner = 12.0 * self.scale;
+        let w = self.width;
+        let h = self.height;
+        if !locked {
+            // A translucent hit area makes the gaps between glyphs draggable.
+            for y in 0..h {
+                for x in 0..w {
+                    let dx = (corner - x.min(w - 1 - x) as f32).max(0.0);
+                    let dy = (corner - y.min(h - 1 - y) as f32).max(0.0);
+                    let a = (corner + 0.5 - (dx * dx + dy * dy).sqrt()).clamp(0.0, 1.0);
+                    blend(
+                        &mut pixels[(y * w + x) as usize],
+                        0x0a111d,
+                        (a * 166.0) as u32,
+                    );
+                }
+            }
+        }
+        // Outline text only. In click-through mode the rest is fully transparent.
+        let mut shade = vec![0u8; pixels.len()];
+        for (index, &ink) in self.ink.iter().enumerate() {
+            let a = (ink >> 24) as u8;
+            if a == 0 {
+                continue;
+            }
+            let x = index as i32 % w;
+            let y = index as i32 / w;
+            for sy in (y - radius).max(0)..=(y + radius + 1).min(h - 1) {
+                for sx in (x - radius).max(0)..=(x + radius).min(w - 1) {
+                    let entry = &mut shade[(sy * w + sx) as usize];
+                    *entry = (*entry).max(a);
+                }
+            }
+        }
+        for ((dst, ink), shadow) in pixels.iter_mut().zip(self.ink).zip(shade) {
+            if shadow > 0 {
+                blend(
+                    dst,
+                    0x030711,
+                    u32::from(shadow) * (if locked { 205 } else { 93 }) / 255,
+                );
+            }
+            if ink >> 24 != 0 {
+                blend(dst, ink, ink >> 24);
+            }
+        }
+        Frame {
+            width: w,
+            height: h,
+            pixels,
+        }
+    }
+}
+
+pub fn render(
+    font: &FontVec,
+    sample: Option<&Snapshot>,
+    dpi: u32,
+    locked: bool,
+    mask: u16,
+    zoom: u32,
+) -> Frame {
+    let scale = dpi.clamp(96, 480) as f32 / 96.0 * (zoom as f32 / 100.0);
+    let (widths, logical_width, logical_height) = layout(mask);
+    let width = (logical_width as f32 * scale).round() as i32;
+    let height = (logical_height as f32 * scale).round() as i32;
+    let mut canvas = Canvas {
+        font,
+        scale,
+        width,
+        height,
+        ink: vec![0; (width * height) as usize],
+    };
+    let cells = sample.map(values);
+    let mut y = 27;
+    for (row, group) in GROUPS.into_iter().enumerate() {
+        if widths[row] == 0 {
+            continue;
+        }
+        canvas.text(LABELS[row], 15, y, 19.0, COLORS[row]);
+        if let Some(cells) = &cells {
+            let mut x = 62;
+            for i in group.filter(|i| mask & (1 << i) != 0) {
+                x += SPANS[i];
+                if row == 5 {
+                    let label = if i == 10 { "CPU" } else { "GPU" };
+                    let rpm = cells[i].trim_end_matches(" RPM");
+                    canvas.text(
+                        &format!("{label}  {rpm}"),
+                        x - SPANS[i] + 16,
+                        y,
+                        21.0,
+                        0xf7faff,
+                    );
+                    continue;
+                }
+                let anchor = if row >= 2 { 78 } else { -x };
+                canvas.text(&cells[i], anchor, y, 21.0, 0xf7faff);
+            }
+        } else {
+            canvas.text("…", -110, y, 21.0, 0xf7faff);
+        }
+        y += 26;
+    }
+    canvas.finish(locked)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use hardware_monitor::{CpuSample, GpuSample};
+
+    fn snapshot() -> Snapshot {
+        Snapshot {
+            laptop: hardware_monitor::LaptopSample {
+                battery_w: Some(45.0),
+                cpu_rpm: Some(3200),
+                gpu_rpm: Some(2900),
+            },
+            cpu: CpuSample {
+                usage_percent: Some(14.0),
+                temperature_c: Some(74.6),
+                ghz: Some(3.79),
+                power_w: Some(24.1),
+            },
+            gpu: GpuSample {
+                usage_percent: Some(0),
+                temperature_c: Some(50),
+                power_w: Some(9.2),
+                vram: Some(MemorySample {
+                    used: 630 << 20,
+                    total: 4 << 30,
+                }),
+            },
+            ram: Some(MemorySample {
+                used: 8909 << 20,
+                total: 16 << 30,
+            }),
+        }
+    }
+
+    #[test]
+    fn renders_all_rows() {
+        assert_eq!(
+            values(&snapshot()),
+            [
+                "14%",
+                "75°C",
+                "3.79 GHz",
+                "24.1 W",
+                "0%",
+                "50°C",
+                "9.2 W",
+                "8.7 / 16 GB",
+                "0.6 / 4 GB",
+                "+45.0 W",
+                "3200 RPM",
+                "2900 RPM"
+            ]
+        );
+    }
+
+    #[test]
+    fn unavailable_values_stay_in_their_columns() {
+        let mut s = snapshot();
+        s.cpu.power_w = None;
+        s.gpu = GpuSample::default();
+        let fields = values(&s);
+        assert_eq!(fields[3], "-- W");
+        assert_eq!(fields[1], "75°C");
+        assert_eq!(fields[8], "-- / -- GB");
+    }
+
+    #[test]
+    fn compact_rows_match_selected_metrics() {
+        assert_eq!(layout(1 << 3), ([71, 0, 0, 0, 0, 0], 148, 42));
+        assert_eq!(
+            layout((1 << 1) | (1 << 6) | (1 << 8)),
+            ([60, 71, 0, 140, 0, 0], 217, 94)
+        );
+        assert_eq!(layout(ALL).1, WIDTH);
+        assert_eq!(layout(ALL).2, HEIGHT);
+    }
+
+    #[test]
+    fn zoom_scales_both_dimensions_and_respects_dpi() {
+        let font = load_font().unwrap();
+        for (dpi, zoom, w, h) in [
+            (96, 50, 168, 86),
+            (96, 125, 419, 215),
+            (96, 200, 670, 344),
+            (192, 50, 335, 172),
+        ] {
+            let frame = render(&font, Some(&snapshot()), dpi, true, ALL, zoom);
+            assert_eq!((frame.width, frame.height), (w, h));
+        }
+    }
+
+    #[test]
+    fn transparent_background_in_locked_mode_across_dpi_settings() {
+        let font = load_font().expect("Windows font");
+        for dpi in [96, 120, 144, 192] {
+            let locked = render(&font, Some(&snapshot()), dpi, true, ALL, 100);
+            let edit = render(&font, Some(&snapshot()), dpi, false, ALL, 100);
+            let (w, h) = (locked.width as usize, locked.height as usize);
+            assert_eq!(w, (WIDTH as usize * dpi as usize + 48) / 96);
+            assert_eq!(h, HEIGHT as usize * dpi as usize / 96);
+            assert_eq!(locked.pixels.len(), w * h);
+            let blank = (h - 5) * w + w / 2;
+            assert_eq!(locked.pixels[blank], 0);
+            assert!((1..255).contains(&(edit.pixels[blank] >> 24)));
+            assert_eq!(edit.pixels[0], 0);
+            for i in 0..6 {
+                let row = &locked.pixels[w * (i * h / 6)..w * ((i + 1) * h / 6)];
+                assert!(row.iter().any(|px| px >> 24 > 230));
+            }
+            for px in locked.pixels.iter().chain(&edit.pixels) {
+                let [b, g, r, a] = px.to_le_bytes();
+                assert!(b <= a && g <= a && r <= a);
+            }
+        }
+    }
+}
