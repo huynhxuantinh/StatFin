@@ -14,8 +14,11 @@ const WIDTH: i32 = 1166;
 const HEIGHT: i32 = 656;
 const NAME: *const u16 = w!("RustHardwareMonitor.Main");
 const WHITE: u32 = 0xf1f5fb;
+// Looks like WHITE in dark mode. Light mode maps it to a dark ink, unlike toggle knobs.
+const ICON: u32 = 0xf1f5fa;
 const MUTED: u32 = 0xc0cbda;
-const GREEN: u32 = 0x65ebc0;
+const ACC: u32 = draw::ACCENT_TOKEN;
+const ON_ACC: u32 = draw::ON_ACCENT;
 const MINIMIZE: usize = 300;
 const MOUSE_LEAVE: u32 = 0x02a3;
 
@@ -41,6 +44,7 @@ struct State {
     gallery_filter: usize,
     settings_tab: usize,
     background: Option<(i32, i32, Vec<u32>)>,
+    light: Option<bool>,
     frame: Option<Frame>,
     buttons: Vec<Button>,
     focus: Option<usize>,
@@ -169,11 +173,13 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
                 } else {
                     return DefWindowProcW(hwnd, msg, wp, lp);
                 };
-                if let Some(i) = index {
-                    let action = STATE.with_borrow_mut(|s| {
+                let action = index.and_then(|i| {
+                    STATE.with_borrow_mut(|s| {
                         s.focus = if msg == WM_LBUTTONUP { None } else { Some(i) };
-                        s.buttons[i].action
-                    });
+                        s.buttons.get(i).map(|b| b.action)
+                    })
+                });
+                if let Some(action) = action {
                     if action >= DASH {
                         theme::change(hwnd, action);
                         post(hwnd, REFRESH);
@@ -242,12 +248,7 @@ pub(super) fn create(icon: HICON) -> io::Result<HWND> {
         if hwnd.is_null() {
             return Err(io::Error::last_os_error());
         }
-        for (key, value) in [
-            (DWMWA_USE_IMMERSIVE_DARK_MODE, 1u32),
-            (DWMWA_CAPTION_COLOR, 0x00171310u32),
-        ] {
-            DwmSetWindowAttribute(hwnd, key as u32, (&raw const value).cast(), 4);
-        }
+        caption(hwnd, false);
         Ok(hwnd)
     }
 }
@@ -260,6 +261,22 @@ pub(super) fn show(hwnd: HWND) {
     }
 }
 
+/// Matches the native title bar to the selected color mode.
+fn caption(hwnd: HWND, light: bool) {
+    let color: u32 = if light { 0x00f0ede8 } else { 0x00171310 };
+    for (key, value) in [
+        (DWMWA_USE_IMMERSIVE_DARK_MODE, u32::from(!light)),
+        (DWMWA_CAPTION_COLOR, color),
+    ] {
+        // SAFETY: hwnd is live and both attributes take one DWORD.
+        unsafe {
+            DwmSetWindowAttribute(hwnd, key as u32, (&raw const value).cast(), 4);
+        }
+    }
+}
+
+type PresetThumbs = Option<(bool, Vec<Frame>)>;
+thread_local! {static PRESET_THUMBS:RefCell<PresetThumbs>=const {RefCell::new(None)};}
 thread_local! {static WALLPAPER_THUMBS:RefCell<Option<Vec<Frame>>>=const {RefCell::new(None)};}
 
 struct Board {
@@ -274,38 +291,61 @@ struct Board {
     hover: Option<usize>,
 }
 
+#[derive(Clone, Copy)]
+enum Hover {
+    Surface,
+    Accent,
+}
+
+// Distance from a pixel center to the edge of a rounded rectangle, negative inside.
+fn edge_distance(x: f32, y: f32, w: f32, h: f32, radius: f32) -> f32 {
+    let qx = (x - w / 2.).abs() - (w / 2. - radius);
+    let qy = (y - h / 2.).abs() - (h / 2. - radius);
+    qx.max(0.).hypot(qy.max(0.)) + qx.max(qy).min(0.) - radius
+}
+
 impl Board {
     fn rect(&mut self, bounds: [i32; 4], radius: i32, color: u32) {
-        let [x, y, w, h] = bounds;
-        let round = |v: i32| (v as f32 * self.scale).round() as i32;
-        let (x0, x1, y0, y1) = (round(x), round(x + w), round(y), round(y + h));
-        let r = round(radius).min((x1 - x0) / 2).min((y1 - y0) / 2);
         let opacity = match color {
             CARD => self.opacity,
             0x09111e => 205,
+            // The overlay preview stays dark, because the overlay text is white.
+            0x091320 if self.light => 225,
             0x091320 => 155,
             0x1b3844 => 215,
-            0x314050 => 212,
             0x111e2d => 132,
             _ => 255,
         };
-        let color = if color == GREEN { self.accent } else { color };
-        let color = if self.light {
-            match color {
+        let color = match color {
+            ACC if self.light => draw::darken_to(self.accent, 175.),
+            ACC => self.accent,
+            c if self.light => match c {
+                ICON => 0x4b5565,
                 0x09111e => 0xe8edf3,
                 0x1b3844 => 0xe1e9f2,
                 0x111e2d => 0xe9edf2,
                 0x121b29 => 0xf4f6fa,
                 0x253446 => 0xdce3eb,
                 0x344050 | 0x343e4c => 0xcbd4df,
-                0x0a1017 => 0xf8fafc,
-                0x091320 => 0xecf1f6,
-                0x35404e => 0xd0d8e1,
-                _ => color,
-            }
-        } else {
-            color
+                0x35404e | 0x313b48 => 0xd0d8e1,
+                0x536073 => 0x98a4b3,
+                0x181e28 => 0xffffff,
+                0x171e28 => 0xf4f6fa,
+                0x485568 => 0xaab5c3,
+                0x101822 => 0xffffff,
+                c if draw::COLORS.contains(&c) => draw::darken_to(c, 135.),
+                c => c,
+            },
+            c => c,
         };
+        self.fill(bounds, radius, color, opacity);
+    }
+
+    fn fill(&mut self, bounds: [i32; 4], radius: i32, color: u32, opacity: u32) {
+        let [x, y, w, h] = bounds;
+        let round = |v: i32| (v as f32 * self.scale).round() as i32;
+        let (x0, x1, y0, y1) = (round(x), round(x + w), round(y), round(y + h));
+        let r = round(radius).min((x1 - x0) / 2).min((y1 - y0) / 2);
         for j in y0..y1 {
             let edge = (j - y0).min(y1 - 1 - j);
             let inset = if edge < r { r } else { 0 };
@@ -330,19 +370,71 @@ impl Board {
         }
     }
 
-    fn button(&mut self, bounds: [i32; 4], action: usize, color: u32) {
+    /// An outline drawn just inside `bounds`. The color is used as given.
+    fn ring(&mut self, bounds: [i32; 4], radius: i32, thickness: f32, color: u32) {
+        let [x, y, w, h] = bounds.map(|v| v as f32 * self.scale);
+        let (r, t) = (radius as f32 * self.scale, thickness * self.scale);
+        let height = self.pixels.len() as i32 / self.width;
+        for py in (y.floor() as i32).max(0)..((y + h).ceil() as i32).min(height) {
+            for px in (x.floor() as i32).max(0)..((x + w).ceil() as i32).min(self.width) {
+                let d = edge_distance(px as f32 + 0.5 - x, py as f32 + 0.5 - y, w, h, r);
+                let coverage = (0.5 - d).clamp(0., 1.) - (0.5 - d - t).clamp(0., 1.);
+                if coverage > 0. {
+                    let at = (py * self.width + px) as usize;
+                    draw::blend(
+                        &mut self.pixels[at],
+                        color,
+                        (coverage * 255.).round() as u32,
+                    );
+                }
+            }
+        }
+    }
+
+    fn accent_ring(&self) -> u32 {
+        if self.light {
+            draw::darken_to(self.accent, 135.)
+        } else {
+            self.accent
+        }
+    }
+
+    /// Registers a clickable area and draws its hover and keyboard-focus states.
+    fn area(&mut self, bounds: [i32; 4], radius: i32, action: usize, hover: Hover) {
         let [x, y, w, h] = bounds;
         let index = Some(self.buttons.len());
-        if self.focus == index {
-            self.rect([x - 2, y - 2, w + 4, h + 4], 10, WHITE);
+        if self.hover == index {
+            match hover {
+                Hover::Accent => self.fill(bounds, radius, 0xffffff, 48),
+                Hover::Surface if self.light => self.fill(bounds, radius, 0x0b1220, 18),
+                Hover::Surface => self.fill(bounds, radius, 0xffffff, 22),
+            }
         }
-        let fill = if self.hover == index {
-            if color == GREEN { 0x96ffdf } else { 0x314050 }
-        } else {
-            color
-        };
-        self.rect(bounds, 8, fill);
+        if self.focus == index {
+            let color = if self.light { 0x202733 } else { WHITE };
+            self.ring([x - 3, y - 3, w + 6, h + 6], radius + 3, 2., color);
+        }
         self.buttons.push(Button { x, y, w, h, action });
+    }
+
+    fn button(&mut self, bounds: [i32; 4], action: usize, color: u32) {
+        self.rect(bounds, 8, color);
+        let hover = if color == ACC {
+            Hover::Accent
+        } else {
+            Hover::Surface
+        };
+        self.area(bounds, 8, action, hover);
+    }
+
+    fn check_badge(&mut self, x: i32, y: i32) {
+        self.rect([x, y, 22, 22], 11, ACC);
+        for i in 0..4 {
+            self.rect([x + 6 + i, y + 10 + i, 2, 2], 1, ON_ACC);
+        }
+        for i in 0..7 {
+            self.rect([x + 9 + i, y + 13 - i, 2, 2], 1, ON_ACC);
+        }
     }
 
     fn check(&mut self, x: i32, y: i32, on: bool, color: u32) {
@@ -431,21 +523,68 @@ impl Board {
                 .cloned()
         });
         if let Some(frame) = thumb {
-            let round = |v: i32| (v as f32 * self.scale).round() as i32;
-            let (left, top, ww, hh) = (round(x), round(y), round(w), round(h));
-            let radius = (round(7)).min(ww / 2).min(hh / 2);
-            for dy in 0..hh {
-                let edge = dy.min(hh - 1 - dy);
-                let inset = if edge < radius { radius - edge } else { 0 };
-                for dx in inset..ww - inset {
-                    let sx = (dx as i64 * frame.width as i64 / ww as i64) as usize;
-                    let sy = (dy as i64 * frame.height as i64 / hh as i64) as usize;
-                    let pixel = frame.pixels[sy * frame.width as usize + sx];
-                    if pixel >> 24 > 0 {
-                        let at = ((top + dy) * self.width + left + dx) as usize;
-                        draw::blend(&mut self.pixels[at], pixel & 0xffffff, pixel >> 24);
+            self.picture(&frame, [x, y, w, h], 7);
+        }
+    }
+
+    fn preset_thumb(&mut self, index: usize, bounds: [i32; 4]) {
+        let light = self.light;
+        let frame = PRESET_THUMBS.with_borrow_mut(|cache| {
+            if cache.as_ref().is_none_or(|(mode, _)| *mode != light) {
+                let frames = (0..PRESET_NAMES.len())
+                    .map(|i| preset_frame(240, 147, i, light))
+                    .collect();
+                *cache = Some((light, frames));
+            }
+            cache.as_ref().unwrap().1[index].clone()
+        });
+        self.picture(&frame, bounds, 7);
+    }
+
+    /// Draws `frame` cropped to fill `bounds`, with antialiased rounded corners.
+    fn picture(&mut self, frame: &Frame, bounds: [i32; 4], radius: i32) {
+        let [x, y, w, h] = bounds;
+        let round = |v: i32| (v as f32 * self.scale).round() as i32;
+        let (left, top) = (round(x), round(y));
+        let (ww, hh) = (round(x + w) - left, round(y + h) - top);
+        if ww <= 0 || hh <= 0 || frame.width <= 0 || frame.height <= 0 {
+            return;
+        }
+        let zoom = (frame.width as f32 / ww as f32).min(frame.height as f32 / hh as f32);
+        let ox = (frame.width as f32 - ww as f32 * zoom) / 2.;
+        let oy = (frame.height as f32 - hh as f32 * zoom) / 2.;
+        let taps = zoom.ceil().clamp(1., 4.) as i32;
+        let r = radius as f32 * self.scale;
+        for dy in 0..hh {
+            for dx in 0..ww {
+                let d = edge_distance(dx as f32 + 0.5, dy as f32 + 0.5, ww as f32, hh as f32, r);
+                let coverage = (0.5 - d).clamp(0., 1.);
+                if coverage <= 0. {
+                    continue;
+                }
+                let mut sum = [0u32; 4];
+                for ty in 0..taps {
+                    for tx in 0..taps {
+                        let at = |o: f32, p: i32, t: i32, max: i32| {
+                            let v = o + (p as f32 + (t as f32 + 0.5) / taps as f32) * zoom;
+                            (v as i32).clamp(0, max - 1)
+                        };
+                        let (sx, sy) = (at(ox, dx, tx, frame.width), at(oy, dy, ty, frame.height));
+                        let [b, g, r, a] =
+                            frame.pixels[(sy * frame.width + sx) as usize].to_le_bytes();
+                        sum[0] += a as u32;
+                        sum[1] += r as u32 * a as u32;
+                        sum[2] += g as u32 * a as u32;
+                        sum[3] += b as u32 * a as u32;
                     }
                 }
+                if sum[0] == 0 {
+                    continue;
+                }
+                let color = (sum[1] / sum[0]) << 16 | (sum[2] / sum[0]) << 8 | (sum[3] / sum[0]);
+                let alpha = (sum[0] as f32 / (taps * taps) as f32 * coverage).round() as u32;
+                let at = ((top + dy) * self.width + left + dx) as usize;
+                draw::blend(&mut self.pixels[at], color, alpha);
             }
         }
     }
@@ -537,7 +676,11 @@ pub(super) fn update(
         ACCENTS[theme.accent],
         theme.font,
     );
-    let (pixels, style, missing) = STATE.with_borrow_mut(|s| {
+    let (pixels, style, tab, missing) = STATE.with_borrow_mut(|s| {
+        if s.light.replace(light) != Some(light) {
+            caption(hwnd, light);
+            s.background = None;
+        }
         if s.background
             .as_ref()
             .is_none_or(|(w, h, _)| (*w, *h) != (r.right, r.bottom))
@@ -550,7 +693,17 @@ pub(super) fn update(
                 pixels.unwrap_or_else(|_| vec![0xff101722; (r.right * r.bottom) as usize]),
             ));
         }
-        (s.background.as_ref().unwrap().2.clone(), s.style, s.missing)
+        (
+            s.background.as_ref().unwrap().2.clone(),
+            s.style,
+            s.settings_tab,
+            s.missing,
+        )
+    });
+    let backdrop = (style && tab == 1).then(|| Frame {
+        width: r.right,
+        height: r.bottom,
+        pixels: pixels.clone(),
     });
     let mut b = Board {
         pixels,
@@ -566,40 +719,41 @@ pub(super) fn update(
     b.rect([0, 0, 214, HEIGHT], 0, 0x09111e);
     b.rect([213, 0, 1, HEIGHT], 0, 0x253446);
     b.wordmark();
-    ink.text("Performance at a glance", 26, 94, 18., MUTED);
+    ink.fit("Performance at a glance", 26, 94, 18., MUTED, 176);
     for (j, (action, label)) in [(DASH, "Tổng quan"), (STYLE, "Giao diện")]
         .into_iter()
         .enumerate()
     {
         let y = 148 + 58 * j as i32;
         let active = style == (j == 1);
-        let c = if active { GREEN } else { WHITE };
+        let c = if active { ACC } else { WHITE };
+        let icon = if active { ACC } else { ICON };
         b.button(
             [15, y, 184, 47],
             action,
             if active { 0x1b3844 } else { 0x111e2d },
         );
         if active {
-            b.rect([15, y + 11, 3, 25], 1, GREEN);
+            b.rect([15, y + 11, 3, 25], 1, ACC);
         }
         if j == 0 {
             for n in 0..4 {
-                b.rect([34 + n % 2 * 10, y + 15 + n / 2 * 10, 8, 8], 2, c);
+                b.rect([34 + n % 2 * 10, y + 15 + n / 2 * 10, 8, 8], 2, icon);
             }
         } else {
             for n in 0..3 {
-                b.rect([33, y + 16 + n * 7, 20, 2], 1, c);
-                b.rect([36 + (n % 2) * 9, y + 14 + n * 7, 5, 6], 2, c);
+                b.rect([33, y + 16 + n * 7, 20, 2], 1, icon);
+                b.rect([36 + (n % 2) * 9, y + 14 + n * 7, 5, 6], 2, icon);
             }
         }
-        ink.text(label, 68, y + 30, 21., c);
+        ink.fit(label, 68, y + 30, 21., c, 122);
     }
     b.rect(
         [26, 498, 9, 9],
         5,
-        if sample.is_some() { GREEN } else { MUTED },
+        if sample.is_some() { ACC } else { 0x929cac },
     );
-    ink.text(
+    ink.fit(
         if sample.is_some() {
             "Cập nhật mỗi giây"
         } else {
@@ -609,24 +763,26 @@ pub(super) fn update(
         507,
         17.,
         MUTED,
+        160,
     );
-    b.button([20, 530, 174, 44], MINIMIZE, GREEN);
-    ink.text("Ẩn xuống khay", 54, 558, 20., 0x092c25);
+    b.button([20, 530, 174, 44], MINIMIZE, ACC);
+    ink.center("Ẩn xuống khay", [20, 530, 174, 44], 19., ON_ACC);
     b.button([20, 586, 174, 40], QUIT, 0x111e2d);
-    ink.text("Thoát StatFin", 58, 612, 18., WHITE);
+    ink.center("Thoát StatFin", [20, 586, 174, 40], 18., WHITE);
     if style {
-        appearance(&mut b, &mut ink, &theme, missing);
+        appearance(&mut b, &mut ink, &theme, missing, sample, backdrop.as_ref());
     } else {
-        ink.text("Thông số máy", 248, 73, 36., WHITE);
-        ink.text(
+        ink.fit("Thông số máy", 248, 73, 36., WHITE, 420);
+        ink.fit(
             "Chọn chỉ số để hiển thị trên bảng nổi",
             249,
             101,
             18.,
-            WHITE,
+            MUTED,
+            420,
         );
         b.button([680, 58, 110, 36], SHOW_ALL, BTN);
-        ink.text("Hiện tất cả", 698, 81, 17., WHITE);
+        ink.center("Hiện tất cả", [680, 58, 110, 36], 17., WHITE);
         b.rect([818, 40, 328, 570], 18, CARD);
         const SEP: u32 = 0x344050;
         const RAIL: u32 = 0x111e2d;
@@ -680,19 +836,21 @@ pub(super) fn update(
                     b.rect([x - 1, y + 56, 1, 50], 0, 0x343e4c);
                 }
                 b.check(x + 10, y + 56, active, accent);
-                ink.text(
+                ink.fit(
                     labels[i],
                     x + 30,
                     y + 68,
                     16.,
                     if active { MUTED } else { 0x929cac },
+                    width - 38,
                 );
-                ink.text(
+                ink.fit(
                     val(i),
                     x + 10,
                     y + 99,
                     24.,
                     if active { WHITE } else { 0x96a3b7 },
+                    width - 18,
                 );
             }
         }
@@ -703,14 +861,22 @@ pub(super) fn update(
             let color = draw::COLORS[2 + j];
             b.button([x, 398, 264, 100], FIRST_FIELD + i, CARD);
             b.check(x + 17, 416, active, color);
-            ink.text(
+            ink.fit(
                 labels[i],
                 x + 40,
                 429,
                 19.,
                 if active { color } else { MUTED },
+                210,
             );
-            ink.text(val(i), x + 17, 462, 25., if active { WHITE } else { MUTED });
+            ink.fit(
+                val(i),
+                x + 17,
+                462,
+                25.,
+                if active { WHITE } else { MUTED },
+                230,
+            );
             let mem = sample.and_then(|s| {
                 if j == 0 {
                     s.ram.as_ref()
@@ -736,10 +902,24 @@ pub(super) fn update(
             let color = [draw::COLORS[4], draw::COLORS[0], draw::COLORS[1]][j];
             b.button([x, 510, 170, 78], FIRST_FIELD + i, CARD);
             b.check(x + 14, 525, active, color);
-            ink.text(label, x + 36, 538, 18., if active { color } else { MUTED });
-            ink.text(val(i), x + 14, 571, 23., if active { WHITE } else { MUTED });
+            ink.fit(
+                label,
+                x + 36,
+                538,
+                18.,
+                if active { color } else { MUTED },
+                126,
+            );
+            ink.fit(
+                val(i),
+                x + 14,
+                571,
+                23.,
+                if active { WHITE } else { MUTED },
+                146,
+            );
         }
-        ink.text("Bảng nổi", 840, 75, 27., WHITE);
+        ink.fit("Bảng nổi", 840, 75, 27., WHITE, 160);
         ink.text(
             &format!("{} / {} chỉ số", fields.count_ones(), draw::ITEMS.len()),
             -1128,
@@ -764,14 +944,14 @@ pub(super) fn update(
             (scale * fit.min(zoom as f32)).round().max(1.) as u32,
         );
         b.preview(&preview);
-        ink.text("Kích thước", 840, 362, 19., WHITE);
+        ink.fit("Kích thước", 840, 362, 19., WHITE, 126);
         for (x, label, action) in [(974, "−", ZOOM_OUT), (1094, "+", ZOOM_IN)] {
             b.button([x, 339, 34, 34], action, BTN);
-            ink.text(label, x + 9, 363, 24., WHITE);
+            ink.center(label, [x, 339, 34, 34], 24., WHITE);
         }
-        ink.text(&format!("{zoom}%"), -1074, 363, 21., GREEN);
+        ink.center(&format!("{zoom}%"), [1008, 339, 86, 34], 21., ACC);
         b.button([840, 382, 288, 31], FIRST_ZOOM + 4, RAIL);
-        ink.text("Đặt lại về 100%", 844, 402, 17., GREEN);
+        ink.center("Đặt lại về 100%", [840, 382, 288, 31], 17., ACC);
         b.rect([840, 423, 288, 1], 0, SEP);
         for (i, (title, on, action, shortcut, available)) in [
             ("Hiện bảng nổi", visible, HIDE, "Ctrl + Alt + H", keys[1]),
@@ -783,19 +963,17 @@ pub(super) fn update(
         {
             let y = 428 + 39 * i as i32;
             b.button([834, y, 300, 37], action, RAIL);
-            ink.text(title, 842, y + 24, 18., WHITE);
-            ink.text(
-                if available {
-                    shortcut
-                } else {
-                    "Phím đã bận"
-                },
-                -1068,
-                y + 24,
-                16.,
-                MUTED,
-            );
-            b.rect([1086, y + 8, 42, 22], 11, if on { GREEN } else { 0x485568 });
+            let hint = if available {
+                shortcut
+            } else {
+                "Phím đã bận"
+            };
+            let room = 1076 - 842 - 10;
+            let (title_w, hint_w) = (ink.measure(title, 18.), ink.measure(hint, 16.));
+            let shrink = (room as f32 / (title_w + hint_w)).min(1.);
+            ink.text(title, 842, y + 24, 18. * shrink, WHITE);
+            ink.text(hint, -1076, y + 24, 16. * shrink, MUTED);
+            b.rect([1086, y + 8, 42, 22], 11, if on { ACC } else { 0x485568 });
             b.rect(
                 [if on { 1109 } else { 1089 }, y + 11, 16, 16],
                 8,
@@ -803,7 +981,7 @@ pub(super) fn update(
             );
         }
         b.button([840, 552, 288, 36], RESET, BTN);
-        ink.text("Đặt lại vị trí bảng nổi", 911, 575, 18., WHITE);
+        ink.center("Đặt lại vị trí bảng nổi", [840, 552, 288, 36], 18., WHITE);
     }
     STATE.with_borrow_mut(|s| {
         s.frame = Some(ink.into_opaque(b.pixels));
@@ -815,232 +993,287 @@ pub(super) fn update(
     }
 }
 
-fn appearance(b: &mut Board, ink: &mut draw::Canvas<'_>, theme: &Theme, missing: bool) {
-    let filter = STATE.with_borrow(|s| s.gallery_filter);
-    let tab = STATE.with_borrow(|s| s.settings_tab);
-    for (i, label) in ["Hình nền", "Giao diện"].into_iter().enumerate() {
-        let x = 248 + i as i32 * 126;
-        b.button(
-            [x, 112, 116, 34],
-            SUBTAB + i,
-            if tab == i { GREEN } else { BTN },
-        );
-        ink.text(
-            label,
-            x + 14,
-            135,
-            17.,
-            if tab == i { GREEN } else { WHITE },
-        );
-    }
-    if tab == 1 {
-        appearance_settings(b, ink, theme);
-        return;
-    }
-    ink.text("Thư viện hình nền", 248, 67, 36., WHITE);
-    ink.text("Chọn hình nền cho giao diện StatFin", 249, 96, 18., MUTED);
-    b.button([960, 52, 176, 42], PICK, GREEN);
-    ink.text("＋  Nhập ảnh", 986, 79, 20., 0x092c25);
-    for (i, label) in ["Tất cả", "Anime & art", "Phong cảnh", "ATK Gear"]
-        .into_iter()
-        .enumerate()
-    {
-        let x = 248 + i as i32 * 112;
-        b.button(
-            [x, 128, 104, 34],
-            FILTER + i,
-            if filter == i { GREEN } else { BTN },
-        );
-        ink.text(
-            label,
-            x + 12,
-            151,
-            16.,
-            if filter == i { 0x092c25 } else { WHITE },
-        );
-    }
-    ink.text("10 hình nền", -1136, 151, 16., MUTED);
-    for i in 0..WALLPAPER_COUNT {
-        if filter != 0 && WALLPAPER_GROUPS[i] != filter {
-            continue;
+fn segmented(
+    b: &mut Board,
+    ink: &mut draw::Canvas<'_>,
+    bounds: [i32; 4],
+    labels: &[&str],
+    selected: usize,
+    first: usize,
+) {
+    let [x, y, w, h] = bounds;
+    b.rect(bounds, 11, BTN);
+    let width = (w - 8) / labels.len() as i32;
+    for (i, label) in labels.iter().enumerate() {
+        let segment = [x + 4 + width * i as i32, y + 4, width, h - 8];
+        if i == selected {
+            b.button(segment, first + i, ACC);
+        } else {
+            b.area(segment, 8, first + i, Hover::Surface);
         }
-        let visible_before = (0..i)
-            .filter(|j| filter == 0 || WALLPAPER_GROUPS[*j] == filter)
-            .count();
-        let x = 248 + (visible_before % 4) as i32 * 222;
-        let y = 177 + (visible_before / 4) as i32 * 142;
-        let selected = theme.wallpaper == Some(i);
-        b.button(
-            [x, y, 210, 132],
-            WALLPAPER + i,
-            if selected { 0x1b3844 } else { CARD },
-        );
-        b.wallpaper_thumb(i, x + 4, y + 4, 202, 91);
-        if selected {
-            b.rect([x + 179, y + 11, 19, 19], 9, GREEN);
-            ink.text("✓", x + 184, y + 26, 14., 0x092c25);
-        }
-        ink.text(
-            WALLPAPER_NAMES[i],
-            x + 9,
-            y + 117,
+        ink.center(
+            label,
+            segment,
             16.,
-            if selected { GREEN } else { WHITE },
+            if i == selected { ON_ACC } else { WHITE },
         );
     }
-    let status = if missing {
-        "Ảnh riêng không tìm thấy · Hãy nhập lại"
-    } else if let Some(i) = theme.wallpaper {
-        WALLPAPER_NAMES[i]
-    } else if theme.photo.is_some() {
-        "Ảnh riêng đang được dùng"
-    } else {
-        "Chọn ảnh để đặt làm nền"
-    };
-    ink.text(status, 248, 619, 16., MUTED);
 }
 
-fn appearance_settings(b: &mut Board, ink: &mut draw::Canvas<'_>, theme: &Theme) {
-    ink.text("HUB appearance", 248, 65, 36., WHITE);
-    ink.text(
-        "Màu sắc, nền và phông chữ theo phong cách của bạn",
+fn appearance(
+    b: &mut Board,
+    ink: &mut draw::Canvas<'_>,
+    theme: &Theme,
+    missing: bool,
+    sample: Option<&Snapshot>,
+    backdrop: Option<&Frame>,
+) {
+    let tab = STATE.with_borrow(|s| s.settings_tab);
+    ink.fit("Giao diện", 248, 73, 36., WHITE, 590);
+    ink.fit(
+        if tab == 0 {
+            "Chọn hình nền cho cửa sổ StatFin"
+        } else {
+            "Chỉnh màu sắc, phông chữ và độ trong suốt"
+        },
         249,
-        94,
+        101,
         18.,
         MUTED,
+        600,
     );
-    // A live preview, matching the split preview and controls in ATK HUB.
-    b.rect(
-        [248, 128, 526, 478],
-        14,
-        if b.light { 0xe6eaf0 } else { 0x302b31 },
+    segmented(
+        b,
+        ink,
+        [870, 48, 266, 42],
+        &["Hình nền", "Tùy chỉnh"],
+        tab,
+        SUBTAB,
     );
-    b.rect(
-        [278, 146, 466, 300],
-        13,
-        if b.light { 0xf9fafb } else { 0x63383d },
-    );
-    b.rect(
-        [371, 208, 280, 176],
-        12,
-        if b.light { 0xffffff } else { 0x1b2029 },
-    );
-    ink.text(
-        "StatFin",
-        392,
-        242,
-        23.,
-        if b.light { 0x202733 } else { WHITE },
-    );
-    b.rect(
-        [392, 263, 238, 54],
-        8,
-        if b.light { 0xe8edf3 } else { 0x252d38 },
-    );
-    b.rect([392, 263, 8, 54], 4, theme_color(theme));
-    ink.text(
-        "Performance at a glance",
-        414,
-        297,
-        19.,
-        if b.light { 0x202733 } else { WHITE },
-    );
-    for i in 0..3 {
-        b.rect(
-            [392 + i * 82, 330, 72, 16],
-            4,
-            if b.light { 0xe8edf3 } else { 0x303844 },
-        );
+    if tab == 1 {
+        appearance_settings(b, ink, theme, sample, backdrop);
+    } else {
+        gallery(b, ink, theme, missing);
     }
-    ink.text("Xem trước", 278, 474, 17., MUTED);
-    ink.text("Theme mode", 800, 153, 22., WHITE);
-    for (i, label) in ["Sáng", "Tối", "Theo Windows"].into_iter().enumerate() {
-        let x = 800 + i as i32 * 108;
-        b.button(
-            [x, 169, 102, 38],
-            MODE + i,
-            if theme.mode == i {
-                theme_color(theme)
-            } else {
-                BTN
-            },
-        );
-        ink.text(
-            label,
-            x + 11,
-            194,
-            17.,
-            if theme.mode == i && b.light {
-                0xf9fafb
-            } else {
-                WHITE
-            },
-        );
-    }
-    b.rect(
-        [800, 223, 336, 176],
-        12,
-        if b.light { 0xe6eaf0 } else { 0x202935 },
-    );
-    ink.text("Màu chủ đề", 820, 255, 20., WHITE);
-    for (i, name) in ACCENT_NAMES.iter().enumerate() {
-        let x = 820 + i as i32 * 48;
-        let c = ACCENTS[i];
-        b.rect(
-            [x - 3, 272, 38, 38],
-            19,
-            if theme.accent == i {
-                WHITE
-            } else {
-                if b.light { 0xd1d8e1 } else { 0x273342 }
-            },
-        );
-        b.rect([x, 275, 32, 32], 16, c);
-        b.button([x - 2, 273, 36, 36], ACCENT + i, c);
-        if theme.accent == i {
-            b.rect([x + 9, 286, 4, 9], 2, 0xffffff);
-            b.rect([x + 12, 283, 12, 4], 2, 0xffffff);
-        }
-        let _ = name;
-    }
-    b.rect(
-        [800, 414, 336, 192],
-        12,
-        if b.light { 0xe6eaf0 } else { 0x202935 },
-    );
-    ink.text("Font settings", 820, 448, 22., WHITE);
-    for (i, (name, family)) in [
-        ("Segoe UI", "Born for gaming"),
-        ("Arial", "Clear and simple"),
-        ("Georgia", "Classic serif"),
+}
+
+fn gallery(b: &mut Board, ink: &mut draw::Canvas<'_>, theme: &Theme, missing: bool) {
+    let filter = STATE.with_borrow(|s| s.gallery_filter);
+    let mut x = 248;
+    for (i, (label, width)) in [
+        ("Tất cả", 82),
+        ("Có sẵn", 88),
+        ("Anime & art", 122),
+        ("Phong cảnh", 122),
+        ("ATK Gear", 102),
     ]
     .into_iter()
     .enumerate()
     {
-        let y = 464 + i as i32 * 42;
-        let active = theme.font == i;
-        b.button(
-            [820, y, 296, 36],
-            FONT + i,
-            if active {
-                theme_color(theme)
-            } else {
-                if b.light { 0xf6f8fb } else { 0x293342 }
-            },
-        );
-        ink.text(
-            name,
-            834,
-            y + 24,
-            18.,
-            if active && b.light { 0xffffff } else { WHITE },
-        );
-        let _ = family;
+        let chip = [x, 126, width, 36];
+        b.button(chip, FILTER + i, if filter == i { ACC } else { BTN });
+        ink.center(label, chip, 16., if filter == i { ON_ACC } else { WHITE });
+        x += width + 8;
     }
-    ink.text("Tùy chọn được lưu tự động", 278, 578, 17., MUTED);
+    b.button([980, 124, 156, 40], PICK, ACC);
+    b.rect([1003, 143, 14, 2], 1, ON_ACC);
+    b.rect([1009, 137, 2, 14], 1, ON_ACC);
+    ink.center("Nhập ảnh", [1019, 124, 110, 40], 17., ON_ACC);
+
+    let presets = (0..PRESET_NAMES.len()).map(|i| (0, PRESET + i, PRESET_NAMES[i]));
+    let images =
+        (0..WALLPAPER_COUNT).map(|i| (WALLPAPER_GROUPS[i], WALLPAPER + i, WALLPAPER_NAMES[i]));
+    let tiles: Vec<_> = presets
+        .chain(images)
+        .filter(|(group, ..)| filter == 0 || *group == filter - 1)
+        .collect();
+    ink.fit(
+        &format!("{} hình nền", tiles.len()),
+        -964,
+        150,
+        16.,
+        MUTED,
+        150,
+    );
+    for (slot, (_, action, name)) in tiles.into_iter().enumerate() {
+        let x = 248 + (slot % 5) as i32 * 180;
+        let y = 176 + (slot / 5) as i32 * 146;
+        let selected = if action >= WALLPAPER {
+            theme.wallpaper == Some(action - WALLPAPER)
+        } else {
+            theme.wallpaper.is_none() && theme.photo.is_none() && theme.preset == action - PRESET
+        };
+        b.button([x, y, 168, 136], action, CARD);
+        let thumb = [x + 4, y + 4, 160, 98];
+        if action >= WALLPAPER {
+            b.wallpaper_thumb(action - WALLPAPER, thumb[0], thumb[1], thumb[2], thumb[3]);
+        } else {
+            b.preset_thumb(action - PRESET, thumb);
+        }
+        if selected {
+            b.ring([x, y, 168, 136], 8, 2., b.accent_ring());
+            b.check_badge(x + 136, y + 10);
+        }
+        ink.center(
+            name,
+            [x + 4, y + 103, 160, 31],
+            15.,
+            if selected { ACC } else { WHITE },
+        );
+    }
+    let current = if let Some(i) = theme.wallpaper {
+        WALLPAPER_NAMES[i].to_owned()
+    } else if let Some(path) = &theme.photo {
+        path.file_name()
+            .map_or_else(|| "Ảnh riêng".into(), |n| n.to_string_lossy().into_owned())
+    } else {
+        PRESET_NAMES[theme.preset].to_owned()
+    };
+    let status = if missing {
+        format!("Không tìm thấy ảnh “{current}” · Hãy chọn ảnh khác")
+    } else {
+        format!("Đang dùng: {current}")
+    };
+    ink.fit(&status, 250, 632, 16., MUTED, 884);
 }
-fn theme_color(theme: &Theme) -> u32 {
-    ACCENTS[theme.accent]
+
+fn slider(
+    b: &mut Board,
+    ink: &mut draw::Canvas<'_>,
+    label: &str,
+    baseline: i32,
+    value: usize,
+    first: usize,
+) {
+    ink.fit(label, 780, baseline, 18., WHITE, 240);
+    ink.text(&format!("{} / 5", value + 1), -1116, baseline, 15., MUTED);
+    let (x, y, step) = (792, baseline + 16, 78);
+    b.rect([x, y + 9, 4 * step, 6], 3, 0x313b48);
+    if value > 0 {
+        b.rect([x, y + 9, value as i32 * step, 6], 3, ACC);
+    }
+    for k in 0..5 {
+        let cx = x + step * k as i32;
+        if k == value {
+            b.rect([cx - 12, y, 24, 24], 12, ACC);
+            b.rect([cx - 5, y + 7, 10, 10], 5, ON_ACC);
+        } else {
+            b.rect(
+                [cx - 6, y + 6, 12, 12],
+                6,
+                if k < value { ACC } else { 0x536073 },
+            );
+        }
+        b.area([cx - 16, y - 4, 32, 32], 16, first + k, Hover::Surface);
+    }
+}
+
+fn appearance_settings(
+    b: &mut Board,
+    ink: &mut draw::Canvas<'_>,
+    theme: &Theme,
+    sample: Option<&Snapshot>,
+    backdrop: Option<&Frame>,
+) {
+    // Live preview: the real background with miniature cards on top, so every
+    // control on the right shows its effect here.
+    let frame = [248, 128, 496, 279];
+    if let Some(background) = backdrop {
+        b.picture(background, frame, 14);
+    }
+    b.ring(frame, 14, 1., if b.light { 0xcbd4df } else { 0x344050 });
+    let values = sample.map(draw::values);
+    let value = |i: usize| values.as_ref().map_or("…", |v| v[i].as_str());
+    b.rect([264, 144, 112, 247], 10, 0x09111e);
+    ink.text("StatFin", 280, 180, 21., WHITE);
+    b.rect([274, 204, 92, 32], 7, 0x1b3844);
+    b.rect([274, 213, 3, 14], 1, ACC);
+    ink.fit("Tổng quan", 286, 225, 13., ACC, 74);
+    ink.fit("Giao diện", 286, 265, 13., WHITE, 74);
+    b.rect([274, 345, 92, 32], 7, ACC);
+    ink.center("Ẩn xuống khay", [274, 345, 92, 32], 12., ON_ACC);
+    b.rect([388, 144, 340, 117], 10, CARD);
+    ink.text("CPU", 404, 177, 18., WHITE);
+    ink.fit(value(0), 404, 236, 36., WHITE, 110);
+    for j in 0..19 {
+        b.rect(
+            [538 + 9 * j, 206, 6, 28],
+            2,
+            if j < 11 { ACC } else { 0x35404e },
+        );
+    }
+    for (j, (label, index)) in [("RAM", 7), ("VRAM", 8)].into_iter().enumerate() {
+        let x = 388 + 176 * j as i32;
+        b.rect([x, 273, 164, 118], 10, CARD);
+        ink.text(label, x + 16, 306, 17., WHITE);
+        ink.fit(value(index), x + 16, 343, 19., WHITE, 136);
+        b.meter(x + 16, 359, 132, if j == 0 { 0.64 } else { 0.6 }, ACC);
+    }
+
+    b.rect([248, 421, 496, 96], 13, CARD);
+    ink.fit("Khôi phục giao diện", 268, 459, 19., WHITE, 300);
+    ink.fit(
+        "Nền, màu, phông chữ và độ trong suốt",
+        268,
+        487,
+        15.,
+        MUTED,
+        306,
+    );
+    let reset = [586, 449, 142, 40];
+    b.button(reset, DEFAULT, BTN);
+    ink.center("Về mặc định", reset, 16., WHITE);
+    ink.text("Tùy chọn được lưu tự động", 250, 550, 15., MUTED);
+
+    b.rect([760, 128, 376, 100], 13, CARD);
+    ink.fit("Chế độ màu", 780, 159, 19., WHITE, 330);
+    segmented(
+        b,
+        ink,
+        [776, 172, 344, 42],
+        &["Sáng", "Tối", "Theo Windows"],
+        theme.mode,
+        MODE,
+    );
+
+    b.rect([760, 240, 376, 108], 13, CARD);
+    ink.fit("Màu chủ đề", 780, 273, 19., WHITE, 190);
+    ink.text(ACCENT_NAMES[theme.accent], -1116, 273, 16., MUTED);
+    for (i, &color) in ACCENTS.iter().enumerate() {
+        let (x, y) = (780 + 58 * i as i32, 290);
+        b.fill([x, y, 34, 34], 17, color, 255);
+        if theme.accent == i {
+            let ring = if b.light { 0x202733 } else { WHITE };
+            b.ring([x - 5, y - 5, 44, 44], 22, 2., ring);
+            for n in 0..5 {
+                b.rect([x + 10 + n, y + 16 + n, 3, 3], 1, ON_ACC);
+            }
+            for n in 0..9 {
+                b.rect([x + 14 + n, y + 20 - n, 3, 3], 1, ON_ACC);
+            }
+        }
+        b.area([x, y, 34, 34], 17, ACCENT + i, Hover::Accent);
+    }
+
+    b.rect([760, 360, 376, 100], 13, CARD);
+    ink.fit("Phông chữ", 780, 391, 19., WHITE, 330);
+    segmented(
+        b,
+        ink,
+        [776, 404, 344, 42],
+        &["Segoe UI", "Arial", "Georgia"],
+        theme.font,
+        FONT,
+    );
+
+    b.rect([760, 472, 376, 158], 13, CARD);
+    let dim = if b.light {
+        "Độ sáng nền"
+    } else {
+        "Độ tối nền"
+    };
+    slider(b, ink, dim, 505, theme.dim, DIM);
+    slider(b, ink, "Độ đậm thẻ", 580, theme.glass, GLASS);
 }
 
 #[cfg(test)]

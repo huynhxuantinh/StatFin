@@ -25,6 +25,23 @@ pub const ALL: u16 = (1 << ITEMS.len()) - 1;
 const GROUPS: [std::ops::Range<usize>; 6] = [0..4, 4..7, 7..8, 8..9, 9..10, 10..12];
 const SPANS: [i32; 12] = [48, 60, 79, 71, 48, 60, 71, 140, 140, 124, 117, 117];
 
+/// Placeholder that panel drawing code swaps for the selected accent color.
+/// It must differ from every real color, or that color would change with the accent.
+pub(crate) const ACCENT_TOKEN: u32 = 0x01fe02;
+/// Text and icons on an accent fill. Every accent is light, so this stays dark.
+pub(crate) const ON_ACCENT: u32 = 0x0b1a18;
+
+/// Darkens a color until its luma is at most `max`, for contrast on light surfaces.
+pub(crate) fn darken_to(color: u32, max: f32) -> u32 {
+    let [b, g, r, _] = color.to_le_bytes();
+    let luma = 0.299 * r as f32 + 0.587 * g as f32 + 0.114 * b as f32;
+    if luma <= max {
+        return color;
+    }
+    let channel = |v: u8| (v as f32 * max / luma).round() as u32;
+    channel(r) << 16 | channel(g) << 8 | channel(b)
+}
+
 fn memory(sample: Option<&MemorySample>) -> String {
     let Some(sample) = sample else {
         return "-- / -- GB".into();
@@ -176,32 +193,70 @@ impl Canvas<'_> {
             pixels,
         }
     }
+    /// Width of `text` in logical (unscaled) pixels.
+    pub(crate) fn measure(&self, text: &str, size: f32) -> f32 {
+        let font = self.alternate.as_ref().unwrap_or(self.font);
+        let scaled = font.as_scaled(size);
+        text.chars()
+            .map(|ch| scaled.h_advance(scaled.glyph_id(ch)))
+            .sum()
+    }
+
+    fn size_within(&self, text: &str, size: f32, max: i32) -> f32 {
+        let width = self.measure(text, size);
+        if width > max as f32 {
+            size * max as f32 / width
+        } else {
+            size
+        }
+    }
+
+    /// Like `text`, but shrinks the text when it would be wider than `max`.
+    pub(crate) fn fit(
+        &mut self,
+        text: &str,
+        anchor: i32,
+        baseline: i32,
+        size: f32,
+        color: u32,
+        max: i32,
+    ) {
+        let size = self.size_within(text, size, max);
+        self.text(text, anchor, baseline, size, color);
+    }
+
+    /// Centers text inside logical bounds, shrinking it to keep side padding.
+    pub(crate) fn center(&mut self, text: &str, bounds: [i32; 4], size: f32, color: u32) {
+        let [x, y, w, h] = bounds;
+        let size = self.size_within(text, size, w - 12);
+        let left = x as f32 + (w as f32 - self.measure(text, size)) / 2.;
+        let baseline = y as f32 + h as f32 / 2. + size * 0.28;
+        self.text_at(text, left, baseline, size, color);
+    }
+
     // A negative anchor right-aligns a value so changing digits do not shift columns.
     pub(crate) fn text(&mut self, text: &str, anchor: i32, baseline: i32, size: f32, color: u32) {
+        let mut left = anchor.unsigned_abs() as f32;
+        if anchor < 0 {
+            left -= self.measure(text, size);
+        }
+        self.text_at(text, left, baseline as f32, size, color);
+    }
+
+    fn text_at(&mut self, text: &str, left: f32, baseline: f32, size: f32, color: u32) {
         let font = self.alternate.as_ref().unwrap_or(self.font);
-        let color = if self.light {
-            match color {
-                0xf1f5fb | 0xf7faff => 0x202733,
-                0xc0cbda => 0x586273,
-                0xa4b2c6 => 0x586273,
-                0x65ebc0 => self.accent,
-                0x092c25 => 0xf8fafc,
-                _ => color,
-            }
-        } else if color == 0x65ebc0 {
-            self.accent
-        } else {
-            color
+        let color = match color {
+            ACCENT_TOKEN if self.light => darken_to(self.accent, 100.),
+            ACCENT_TOKEN => self.accent,
+            0xf1f5fb | 0xf7faff if self.light => 0x202733,
+            0xc0cbda if self.light => 0x4b5565,
+            0x929cac | 0x96a3b7 if self.light => 0x667083,
+            c if self.light && COLORS.contains(&c) => darken_to(c, 100.),
+            c => c,
         };
         let scaled = font.as_scaled(size * self.scale);
-        let mut x = anchor.unsigned_abs() as f32 * self.scale;
-        if anchor < 0 {
-            x -= text
-                .chars()
-                .map(|ch| scaled.h_advance(scaled.glyph_id(ch)))
-                .sum::<f32>();
-        }
-        let y = (baseline as f32 * self.scale).round();
+        let mut x = left * self.scale;
+        let y = (baseline * self.scale).round();
         for ch in text.chars() {
             let mut glyph = scaled.scaled_glyph(ch);
             glyph.position = point(x, y);
@@ -214,8 +269,13 @@ impl Canvas<'_> {
                 let px = bounds.min.x as i32 + dx as i32;
                 let py = bounds.min.y as i32 + dy as i32;
                 if (0..self.width).contains(&px) && (0..self.height).contains(&py) {
-                    self.ink[(py * self.width + px) as usize] =
-                        ((coverage * 255.0).round() as u32) << 24 | color;
+                    // Glyph bounding boxes overlap. Keep the stronger coverage so one
+                    // glyph's empty pixels do not erase the edge of its neighbor.
+                    let dst = &mut self.ink[(py * self.width + px) as usize];
+                    let alpha = (coverage * 255.0).round() as u32;
+                    if alpha > *dst >> 24 {
+                        *dst = alpha << 24 | color;
+                    }
                 }
             });
         }

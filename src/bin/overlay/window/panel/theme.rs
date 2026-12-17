@@ -15,7 +15,8 @@ pub(super) const MODE: usize = 490;
 pub(super) const ACCENT: usize = 500;
 pub(super) const FONT: usize = 510;
 pub(super) const ACCENTS: [u32; 6] = [0x65ebc0, 0x69a8ff, 0xb497ff, 0xff8c74, 0xffc45d, 0xff78bd];
-pub(super) const ACCENT_NAMES: [&str; 6] = ["Mint", "Blue", "Violet", "Coral", "Amber", "Pink"];
+pub(super) const ACCENT_NAMES: [&str; 6] =
+    ["Bạc hà", "Xanh dương", "Tím", "San hô", "Hổ phách", "Hồng"];
 pub(super) const WALLPAPER_COUNT: usize = 10;
 pub(super) const WALLPAPER_FILES: [&str; 10] = [
     "01.jpg", "02.webp", "03.jpg", "04.jpg", "05.jpg", "06.jpg", "07.jpg", "08.jpg", "09.jpg",
@@ -34,6 +35,7 @@ pub(super) const WALLPAPER_NAMES: [&str; 10] = [
     "Long · Lam",
 ];
 pub(super) const WALLPAPER_GROUPS: [usize; 10] = [1, 1, 1, 2, 1, 1, 1, 3, 1, 2];
+pub(super) const PRESET_NAMES: [&str; 3] = ["Cực quang", "Hoàng hôn", "Sương mù"];
 pub(super) const PALETTES: [(u32, u32); 3] = [
     (0x13fbd2, 0x3080ff),
     (0xff9665, 0xb548fd),
@@ -65,6 +67,47 @@ impl Default for Theme {
         }
     }
 }
+fn wallpaper_path(exe: &std::path::Path, file: &str) -> Option<PathBuf> {
+    let dir = exe.parent()?;
+    let installed = dir.join("wallpapers").join(file);
+    if installed.is_file() {
+        return Some(installed);
+    }
+    // A Cargo build leaves the binary in target/<profile>, while the images stay
+    // in the repository.
+    dir.ancestors()
+        .take(4)
+        .map(|d| d.join("packaging").join("wallpapers").join(file))
+        .find(|path| path.is_file())
+        .or(Some(installed))
+}
+fn system_uses_light() -> bool {
+    use windows_sys::Win32::System::Registry::*;
+    let mut value = 1u32;
+    let mut size = 4u32;
+    // SAFETY: both strings are static and the output buffer holds one DWORD.
+    let status = unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            w!(r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize"),
+            w!("AppsUseLightTheme"),
+            RRF_RT_REG_DWORD,
+            null_mut(),
+            (&raw mut value).cast(),
+            &mut size,
+        )
+    };
+    // Windows treats a missing value as the light theme.
+    status != 0 || value != 0
+}
+pub(super) fn preset_frame(w: i32, h: i32, index: usize, light: bool) -> Frame {
+    let render = if light { waves_light } else { waves };
+    Frame {
+        width: w,
+        height: h,
+        pixels: render(w as u32, h as u32, index),
+    }
+}
 fn config() -> Option<PathBuf> {
     Some(settings_file()?.with_file_name("statfin-theme.txt"))
 }
@@ -87,7 +130,7 @@ impl Theme {
             mode: lines
                 .next()
                 .and_then(|v| v.parse::<usize>().ok())
-                .unwrap_or(0)
+                .unwrap_or(1)
                 .min(2),
             accent: lines
                 .next()
@@ -129,16 +172,14 @@ impl Theme {
     pub fn is_light(&self) -> bool {
         match self.mode {
             0 => true,
-            2 => unsafe { windows_sys::Win32::Graphics::Gdi::GetSysColor(5) > 0xc0c0c0 },
+            2 => system_uses_light(),
             _ => false,
         }
     }
     pub fn render(&self, w: u32, h: u32) -> Result<Vec<u32>, image::ImageError> {
         let builtin = self.wallpaper.and_then(|i| {
-            std::env::current_exe().ok().and_then(|p| {
-                p.parent()
-                    .map(|d| d.join("wallpapers").join(WALLPAPER_FILES[i]))
-            })
+            let exe = std::env::current_exe().ok()?;
+            wallpaper_path(&exe, WALLPAPER_FILES[i])
         });
         let source = builtin.as_ref().or(self.photo.as_ref());
         let light = self.is_light();
@@ -168,15 +209,17 @@ impl Theme {
             waves(w, h, self.preset)
         };
         for (y, row) in pixels.chunks_exact_mut(w as usize).enumerate() {
+            let dim = self.dim as u32;
             let (tint, shade) = if source.is_some() && light {
-                (0xf0f3f8, 160)
+                (0xf0f3f8, 115 + dim * 30)
             } else if source.is_some() {
-                (
-                    0x040913,
-                    (175.0 * (2.0 - 6.0 * y as f32 / h as f32).clamp(0., 1.)) as u32,
-                )
+                // Photos keep a darker top edge behind the page title.
+                let header = 175.0 * (2.0 - 6.0 * y as f32 / h as f32).clamp(0., 1.);
+                (0x040913, (header as u32).max(dim * 45))
+            } else if light {
+                (0xf0f3f8, dim * 45)
             } else {
-                (0x040913, self.dim as u32 * 45)
+                (0x040913, dim * 45)
             };
             for px in row {
                 draw::blend(px, tint, shade);
@@ -267,7 +310,7 @@ fn pick(hwnd: HWND) -> Option<PathBuf> {
     Some(std::ffi::OsString::from_wide(&file[..file.iter().position(|v| *v == 0)?]).into())
 }
 pub(super) fn change(hwnd: HWND, action: usize) {
-    if (FILTER..=463).contains(&action) {
+    if (FILTER..=464).contains(&action) {
         STATE.with_borrow_mut(|s| s.gallery_filter = action - FILTER);
         return;
     }
@@ -300,7 +343,10 @@ pub(super) fn change(hwnd: HWND, action: usize) {
             }
         }
         SUBTAB..=481 => {
-            STATE.with_borrow_mut(|s| s.settings_tab = action - SUBTAB);
+            STATE.with_borrow_mut(|s| {
+                s.settings_tab = action - SUBTAB;
+                s.focus = None;
+            });
             return;
         }
         DEFAULT => theme = Theme::default(),
@@ -324,9 +370,10 @@ pub(super) fn change(hwnd: HWND, action: usize) {
         show_error("Không lưu được giao diện. Kiểm tra quyền ghi thư mục StatFin.");
     }
     STATE.with_borrow_mut(|s| {
-        if action == MODE || action == ACCENT || action == FONT {
-            s.background = None;
-        } else if !(GLASS..=434).contains(&action) {
+        let same_background = (ACCENT..=505).contains(&action)
+            || (FONT..=512).contains(&action)
+            || (GLASS..=434).contains(&action);
+        if !same_background {
             s.background = cache;
             s.missing = false;
         }
@@ -340,6 +387,23 @@ mod tests {
     fn crop_is_centered_to_fill() {
         assert_eq!(crop(1000, 2000, 800, 400), (1000, 500));
         assert_eq!(crop(2000, 500, 800, 400), (1000, 500));
+    }
+    #[test]
+    fn finds_wallpapers_beside_the_binary_or_in_the_repository() {
+        let root = std::env::temp_dir().join(format!("statfin-test-{}", std::process::id()));
+        let bin = root.join("target").join("release");
+        let repo = root.join("packaging").join("wallpapers");
+        std::fs::create_dir_all(bin.join("wallpapers")).unwrap();
+        std::fs::create_dir_all(&repo).unwrap();
+        let exe = bin.join("overlay.exe");
+        std::fs::write(repo.join("01.jpg"), b"x").unwrap();
+        assert_eq!(wallpaper_path(&exe, "01.jpg"), Some(repo.join("01.jpg")));
+        std::fs::write(bin.join("wallpapers").join("01.jpg"), b"x").unwrap();
+        assert_eq!(
+            wallpaper_path(&exe, "01.jpg"),
+            Some(bin.join("wallpapers").join("01.jpg"))
+        );
+        std::fs::remove_dir_all(root).unwrap();
     }
     #[test]
     fn theme_preserves_photo_path_and_library_selection() {
@@ -368,6 +432,7 @@ D:\\wallpaper.png",
         )
         .unwrap();
         assert_eq!(old.wallpaper, None);
+        assert_eq!(old.mode, 1);
         assert!(Theme::parse("broken").is_none());
     }
 }

@@ -16,9 +16,12 @@ Mỗi lần mở, app yêu cầu tác vụ **Hardware Monitor - CPU** đọc c�
 
 ## Giao diện
 
-Trong **Giao diện**, chọn một trong ba nền có sẵn hoặc **Chọn ảnh từ máy** (JPG, PNG, WebP, BMP). StatFin căn giữa và cắt phần thừa để ảnh phủ cửa sổ. Có thể chỉnh độ tối của nền và độ đậm của thẻ độc lập. **Về mặc định** khôi phục giao diện ban đầu.
+Mục **Giao diện** có hai thẻ. Mọi lựa chọn được lưu tự động trên máy.
 
-App lưu đường dẫn ảnh trong `statfin-theme.txt` cạnh tệp chạy. Nếu đổi tên hoặc di chuyển ảnh, hãy chọn lại. Nền chỉ áp dụng cho cửa sổ chính. Bảng nổi vẫn trong suốt.
+- **Hình nền**: ba nền có sẵn (Cực quang, Hoàng hôn, Sương mù), mười ảnh đóng gói kèm app và nút **Nhập ảnh** để chọn ảnh từ máy (JPG, PNG, WebP, BMP). StatFin căn giữa và cắt phần thừa để ảnh phủ cửa sổ.
+- **Tùy chỉnh**: chế độ sáng, tối hoặc theo Windows, màu chủ đề, phông chữ, độ tối (hoặc độ sáng) của nền và độ đậm của thẻ, kèm khung xem trước. **Về mặc định** khôi phục giao diện ban đầu.
+
+App lưu lựa chọn và đường dẫn ảnh trong `statfin-theme.txt` cạnh tệp chạy. Nếu đổi tên hoặc di chuyển ảnh riêng, hãy chọn lại. Nền chỉ áp dụng cho cửa sổ chính. Bảng nổi vẫn trong suốt.
 
 ## Cửa sổ chính và bảng nổi
 
@@ -108,6 +111,4 @@ Xem [kết quả đo](BENCHMARK.md). Sau khi biên dịch bản release, chạy 
 
 ## Thư viện hình nền
 
-Trang Giao diện có sẵn 10 ảnh từ D:\\download lúc đóng gói, chia thành các thẻ có ảnh xem trước. Lọc theo Anime & art, phong cảnh hoặc ATK Gear rồi nhấp thẻ để áp dụng. Nút Nhập ảnh mở bộ chọn ảnh riêng. Bản cài lưu mười ảnh cùng StatFin.exe trong thư mục wallpapers.
-
-Trong mục Giao diện, chọn thẻ Giao diện để đổi chế độ sáng, tối hoặc theo Windows, màu chủ đề và phông chữ. Lựa chọn được lưu tự động trên máy.
+Mười ảnh nền nằm trong `packaging\wallpapers`. Bản cài lưu chúng trong thư mục `wallpapers` cạnh StatFin.exe. Khi chạy từ Cargo, app đọc trực tiếp từ `packaging\wallpapers` của repo.
