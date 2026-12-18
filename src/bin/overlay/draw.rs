@@ -21,6 +21,20 @@ pub const ITEMS: [&str; 12] = [
     "Quạt CPU (RPM)",
     "Quạt GPU (RPM)",
 ];
+pub const ITEMS_EN: [&str; ITEMS.len()] = [
+    "CPU · Usage (%)",
+    "CPU · Temperature (°C)",
+    "CPU · Clock speed (GHz)",
+    "CPU · Power (W)",
+    "GPU · Usage (%)",
+    "GPU · Temperature (°C)",
+    "GPU · Power (W)",
+    "RAM · Used / Total",
+    "VRAM · Used / Total",
+    "Battery · Charge / discharge (W)",
+    "CPU fan (RPM)",
+    "GPU fan (RPM)",
+];
 pub const ALL: u16 = (1 << ITEMS.len()) - 1;
 const GROUPS: [std::ops::Range<usize>; 6] = [0..4, 4..7, 7..8, 8..9, 9..10, 10..12];
 const SPANS: [i32; 12] = [48, 60, 79, 71, 48, 60, 71, 140, 140, 124, 117, 117];
@@ -118,16 +132,26 @@ pub fn load_font() -> io::Result<FontVec> {
     }
     Err(io::Error::new(
         io::ErrorKind::NotFound,
-        "Không tìm thấy phông chữ Windows",
+        super::window::tr("Không tìm thấy phông chữ Windows", "Windows font not found"),
     ))
 }
 
-fn load_named_font(name: &str) -> Option<FontVec> {
-    let dir =
-        PathBuf::from(std::env::var_os("SystemRoot").unwrap_or_else(|| r"C:\\Windows".into()))
-            .join("Fonts");
-    load_named_font_from(&dir, name)
+pub(crate) const FONT_NAMES: [&str; 3] = ["Be Vietnam Pro", "Manrope", "Nunito"];
+
+fn panel_font(index: usize) -> Option<&'static FontVec> {
+    use std::sync::OnceLock;
+    const FILES: [&[u8]; 3] = [
+        include_bytes!("../../../packaging/fonts/bevietnampro.ttf"),
+        include_bytes!("../../../packaging/fonts/manrope.ttf"),
+        include_bytes!("../../../packaging/fonts/nunito.ttf"),
+    ];
+    static CACHE: [OnceLock<Option<FontVec>>; 3] = [const { OnceLock::new() }; 3];
+    CACHE
+        .get(index)?
+        .get_or_init(|| FontVec::try_from_vec(FILES[index].to_vec()).ok())
+        .as_ref()
 }
+
 fn load_named_font_from(dir: &std::path::Path, name: &str) -> Option<FontVec> {
     let bytes = std::fs::read(dir.join(name)).ok()?;
     FontVec::try_from_vec(bytes).ok()
@@ -144,8 +168,9 @@ pub(crate) fn blend(dst: &mut u32, color: u32, alpha: u32) {
 }
 
 pub(crate) struct Canvas<'a> {
+    pub offset: i32,
+    pub top: i32,
     font: &'a FontVec,
-    alternate: Option<FontVec>,
     light: bool,
     accent: u32,
     scale: f32,
@@ -164,20 +189,28 @@ impl Canvas<'_> {
         accent: u32,
         index: usize,
     ) -> Canvas<'_> {
-        let alternate = match index {
-            1 => load_named_font("arialbd.ttf"),
-            2 => load_named_font("georgiab.ttf"),
-            _ => None,
-        };
         Canvas {
-            font,
-            alternate,
+            offset: 0,
+            top: 0,
+            font: panel_font(index).unwrap_or(font),
             light,
             accent,
             scale,
             width,
             height,
             ink: vec![0; (width * height) as usize],
+        }
+    }
+
+    pub(crate) fn clear_rect(&mut self, [x, y, w, h]: [i32; 4]) {
+        let px = |n: i32| (n as f32 * self.scale).round() as usize;
+        for row in self
+            .ink
+            .chunks_exact_mut(self.width as usize)
+            .take(px(y + h))
+            .skip(px(y))
+        {
+            row[px(x)..px(x + w).min(self.width as usize)].fill(0);
         }
     }
 
@@ -195,7 +228,7 @@ impl Canvas<'_> {
     }
     /// Width of `text` in logical (unscaled) pixels.
     pub(crate) fn measure(&self, text: &str, size: f32) -> f32 {
-        let font = self.alternate.as_ref().unwrap_or(self.font);
+        let font = self.font;
         let scaled = font.as_scaled(size);
         text.chars()
             .map(|ch| scaled.h_advance(scaled.glyph_id(ch)))
@@ -244,19 +277,17 @@ impl Canvas<'_> {
     }
 
     fn text_at(&mut self, text: &str, left: f32, baseline: f32, size: f32, color: u32) {
-        let font = self.alternate.as_ref().unwrap_or(self.font);
+        let font = self.font;
         let color = match color {
             ACCENT_TOKEN if self.light => darken_to(self.accent, 100.),
             ACCENT_TOKEN => self.accent,
-            0xf1f5fb | 0xf7faff if self.light => 0x202733,
-            0xc0cbda if self.light => 0x4b5565,
-            0x929cac | 0x96a3b7 if self.light => 0x667083,
+            0xf1f5fb | 0xf7faff | 0xc0cbda | 0x929cac | 0x96a3b7 if self.light => 0x000000,
             c if self.light && COLORS.contains(&c) => darken_to(c, 100.),
             c => c,
         };
         let scaled = font.as_scaled(size * self.scale);
-        let mut x = left * self.scale;
-        let y = (baseline * self.scale).round();
+        let mut x = (left + self.offset as f32) * self.scale;
+        let y = ((baseline + self.top as f32) * self.scale).round();
         for ch in text.chars() {
             let mut glyph = scaled.scaled_glyph(ch);
             glyph.position = point(x, y);
@@ -351,8 +382,9 @@ pub fn render(
     let width = (logical_width as f32 * scale).round() as i32;
     let height = (logical_height as f32 * scale).round() as i32;
     let mut canvas = Canvas {
+        offset: 0,
+        top: 0,
         font,
-        alternate: None,
         light: false,
         accent: 0x65ebc0,
         scale,
@@ -396,6 +428,19 @@ pub fn render(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn bundled_fonts_cover_vietnamese_ui() {
+        for (index, name) in FONT_NAMES.iter().enumerate() {
+            let font = panel_font(index).unwrap();
+            for ch in "Độ đậm của thẻ • Nhiệt độ − 65°C …"
+                .chars()
+                .chain('ạ'..='ỹ')
+            {
+                assert_ne!(font.glyph_id(ch).0, 0, "{name}: {ch}");
+            }
+        }
+    }
+
     use super::*;
     use hardware_monitor::{CpuSample, GpuSample};
 

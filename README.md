@@ -29,7 +29,7 @@ Khi chạy từ mã nguồn, mở `target\release\overlay.exe` để xem cửa s
 
 **Pin · Sạc / xả** hiển thị công suất ròng tại pin. Dấu + là đang sạc, dấu - là đang xả, 0 W là pin nghỉ. Công suất này khác công suất đầu vào của bộ sạc. **Quạt CPU** và **Quạt GPU** dùng dữ liệu ASUS WMI trên máy tương thích. Dòng RPM hiển thị riêng từng quạt được chọn. Giá trị 0 là quạt dừng, còn -- là thiếu dữ liệu. Bản cập nhật từ 0.2 cần xác nhận một lần để nâng cấp phần cảm biến.
 
-Bấm **−** hoặc **+** để thu phóng bảng nổi. Nút **Đặt lại** đưa kích thước về 100%. Ba công tắc điều khiển hiển thị, khóa vị trí và bấm xuyên. Nút **Đặt lại vị trí** đưa bảng về góc trên bên phải và mở khóa.
+Bấm **−** hoặc **+** để thu phóng bảng nổi. Nút **Đặt lại** đưa kích thước về 100%. Ba công tắc điều khiển hiển thị, khóa vị trí và bấm xuyên. Nút **Góc trên phải** hiện bảng ở góc trên bên phải màn hình chính, giữ nguyên khóa vị trí và bấm xuyên. Nút **Đặt lại vị trí** đưa bảng về cùng góc và tắt cả hai tùy chọn.
 
 Nút **×** hoặc **Ẩn xuống khay** chỉ ẩn cửa sổ chính. Nhấp biểu tượng chip xanh trong khay hệ thống hoặc mở lại ứng dụng để hiện cửa sổ. Chọn **Thoát** để đóng cả ứng dụng lẫn bảng nổi.
 

@@ -1,4 +1,27 @@
 mod panel;
+
+const LANG_VI: usize = 16;
+const LANG_EN: usize = 17;
+
+fn language_file() -> Option<std::path::PathBuf> {
+    Some(settings_file()?.with_file_name("statfin-language.txt"))
+}
+thread_local! {
+    static ENGLISH: std::cell::Cell<bool> = std::cell::Cell::new(language_file().and_then(|path|std::fs::read_to_string(path).ok()).is_some_and(|s|s.trim()=="en"));
+}
+pub(super) fn tr<T>(vi: T, en: T) -> T {
+    if ENGLISH.get() { en } else { vi }
+}
+fn set_language(english: bool) {
+    ENGLISH.set(english);
+    if !language_file().is_some_and(|path| std::fs::write(path, tr("vi", "en")).is_ok()) {
+        show_error(tr(
+            "Không lưu được ngôn ngữ.",
+            "Could not save the language setting.",
+        ));
+    }
+}
+
 use super::draw::{self, Frame};
 use hardware_monitor::{Monitor, Snapshot};
 use std::{
@@ -15,7 +38,8 @@ use windows_sys::Win32::{
         HiDpi::*,
         Input::KeyboardAndMouse::*,
         Shell::{
-            NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NOTIFYICONDATAW, Shell_NotifyIconW,
+            NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NIM_MODIFY, NOTIFYICONDATAW,
+            Shell_NotifyIconW,
         },
         WindowsAndMessaging::*,
     },
@@ -28,6 +52,8 @@ const TRAY: u32 = WM_APP + 1;
 const EVENT: u32 = WM_APP + 2;
 const LOCK: usize = 1;
 const PIN: usize = 14;
+const TOP_RIGHT: usize = 15;
+const DISPLAY_CHANGED: usize = 18;
 const HIDE: usize = 2;
 const QUIT: usize = 3;
 const MENU: usize = 4;
@@ -146,7 +172,8 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
             }
             WM_NCLBUTTONDBLCLK => post(hwnd, LOCK),
             WM_NCRBUTTONUP | WM_RBUTTONUP => post(hwnd, MENU),
-            WM_EXITSIZEMOVE | WM_DISPLAYCHANGE | WM_DPICHANGED => post(hwnd, MOVED),
+            WM_EXITSIZEMOVE => post(hwnd, MOVED),
+            WM_DISPLAYCHANGE | WM_DPICHANGED => post(hwnd, DISPLAY_CHANGED),
             WM_HOTKEY => post(hwnd, wp),
             TRAY => match lp as u32 {
                 WM_LBUTTONUP => post(hwnd, OPEN),
@@ -239,6 +266,12 @@ fn settings_file() -> Option<PathBuf> {
     )
 }
 
+enum Placement {
+    Current,
+    TopRight,
+    Saved,
+}
+
 impl Position {
     fn parse(text: &str) -> Option<Self> {
         let mut fields = text.split_whitespace();
@@ -268,7 +301,7 @@ impl Position {
         self.y = self.y.clamp(area.top, (area.bottom - h).max(area.top));
     }
 
-    fn place(&mut self, hwnd: HWND, reset: bool) {
+    fn place(&mut self, hwnd: HWND, placement: Placement) {
         let mut rect = RECT::default();
         let mut info = MONITORINFO {
             cbSize: size_of::<MONITORINFO>() as u32,
@@ -279,19 +312,25 @@ impl Position {
             if GetWindowRect(hwnd, &mut rect) == 0 {
                 return;
             }
-            let display = if reset {
-                MonitorFromPoint(POINT::default(), MONITOR_DEFAULTTOPRIMARY)
-            } else {
-                MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST)
+            let display = match placement {
+                Placement::TopRight => MonitorFromPoint(POINT::default(), MONITOR_DEFAULTTOPRIMARY),
+                Placement::Saved => MonitorFromPoint(
+                    POINT {
+                        x: self.x,
+                        y: self.y,
+                    },
+                    MONITOR_DEFAULTTONEAREST,
+                ),
+                Placement::Current => MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST),
             };
             if GetMonitorInfoW(display, &mut info) == 0 {
                 return;
             }
             let (w, h) = (rect.right - rect.left, rect.bottom - rect.top);
-            (self.x, self.y) = if reset {
-                (info.rcWork.right - w - 24, info.rcWork.top + 24)
-            } else {
-                (rect.left, rect.top)
+            (self.x, self.y) = match placement {
+                Placement::TopRight => (info.rcWork.right - w - 24, info.rcWork.top + 24),
+                Placement::Saved => (self.x, self.y),
+                Placement::Current => (rect.left, rect.top),
             };
             self.fit(info.rcWork, w, h);
             SetWindowPos(
@@ -305,6 +344,34 @@ impl Position {
             );
         }
     }
+}
+
+// Only raise on entry into fullscreen. Never take focus or fight other overlays.
+fn fullscreen_window(hwnd: HWND) -> HWND {
+    let mut rect = RECT::default();
+    let mut info = MONITORINFO {
+        cbSize: size_of::<MONITORINFO>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: both output buffers are valid, and stale foreground handles fail the query.
+    unsafe {
+        let front = GetForegroundWindow();
+        if front.is_null()
+            || GetWindowRect(front, &mut rect) == 0
+            || GetMonitorInfoW(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST), &mut info) == 0
+        {
+            return null_mut();
+        }
+        let area = info.rcMonitor;
+        if rect.left <= area.left
+            && rect.top <= area.top
+            && rect.right >= area.right
+            && rect.bottom >= area.bottom
+        {
+            return front;
+        }
+    }
+    null_mut()
 }
 
 fn apply_controls(hwnd: HWND, pos: Position) {
@@ -346,14 +413,22 @@ fn menu(
         if popup.is_null() {
             return 0;
         }
-        AppendMenuW(popup, MF_STRING, OPEN, w!("Mở StatFin"));
+        AppendMenuW(
+            popup,
+            MF_STRING,
+            OPEN,
+            tr(w!("Mở StatFin"), w!("Open StatFin")),
+        );
         let items = CreatePopupMenu();
         if !items.is_null() {
             for (i, label) in draw::ITEMS.iter().enumerate() {
                 if matches!(i, 4 | 7 | 9) {
                     AppendMenuW(items, MF_SEPARATOR, 0, null());
                 }
-                let wide: Vec<_> = label.encode_utf16().chain([0]).collect();
+                let wide: Vec<_> = tr(*label, draw::ITEMS_EN[i])
+                    .encode_utf16()
+                    .chain([0])
+                    .collect();
                 let mut flags = if fields & (1 << i) != 0 {
                     MF_CHECKED
                 } else {
@@ -365,8 +440,18 @@ fn menu(
                 AppendMenuW(items, flags, FIRST_FIELD + i, wide.as_ptr());
             }
             AppendMenuW(items, MF_SEPARATOR, 0, null());
-            AppendMenuW(items, MF_STRING, SHOW_ALL, w!("Hiện tất cả"));
-            AppendMenuW(popup, MF_POPUP, items as usize, w!("Thông số hiển thị"));
+            AppendMenuW(
+                items,
+                MF_STRING,
+                SHOW_ALL,
+                tr(w!("Hiện tất cả"), w!("Show all")),
+            );
+            AppendMenuW(
+                popup,
+                MF_POPUP,
+                items as usize,
+                tr(w!("Thông số hiển thị"), w!("Visible metrics")),
+            );
             AppendMenuW(popup, MF_SEPARATOR, 0, null());
         }
         let sizes = CreatePopupMenu();
@@ -380,16 +465,19 @@ fn menu(
                 let label: Vec<_> = format!("{percent}%").encode_utf16().chain([0]).collect();
                 AppendMenuW(sizes, flags, FIRST_ZOOM + index, label.as_ptr());
             }
-            let title: Vec<_> = format!("Kích thước ({zoom}%)")
+            let title: Vec<_> = format!("{} ({zoom}%)", tr("Kích thước", "Size"))
                 .encode_utf16()
                 .chain([0])
                 .collect();
             AppendMenuW(popup, MF_POPUP, sizes as usize, title.as_ptr());
         }
         let pin = if keys[2] {
-            w!("Khóa vị trí\tCtrl+Alt+P")
+            tr(
+                w!("Khóa vị trí\tCtrl+Alt+P"),
+                w!("Lock position\tCtrl+Alt+P"),
+            )
         } else {
-            w!("Khóa vị trí")
+            tr(w!("Khóa vị trí"), w!("Lock position"))
         };
         AppendMenuW(
             popup,
@@ -399,9 +487,9 @@ fn menu(
         );
         let locked = pos.locked;
         let lock = if keys[0] {
-            w!("Bấm xuyên\tCtrl+Alt+L")
+            tr(w!("Bấm xuyên\tCtrl+Alt+L"), w!("Click-through\tCtrl+Alt+L"))
         } else {
-            w!("Bấm xuyên")
+            tr(w!("Bấm xuyên"), w!("Click-through"))
         };
         AppendMenuW(
             popup,
@@ -410,15 +498,20 @@ fn menu(
             lock,
         );
         let toggle = match (visible, keys[1]) {
-            (true, true) => w!("Ẩn bảng\tCtrl+Alt+H"),
-            (false, true) => w!("Hiện bảng\tCtrl+Alt+H"),
-            (true, false) => w!("Ẩn bảng"),
-            (false, false) => w!("Hiện bảng"),
+            (true, true) => tr(w!("Ẩn bảng\tCtrl+Alt+H"), w!("Hide overlay\tCtrl+Alt+H")),
+            (false, true) => tr(w!("Hiện bảng\tCtrl+Alt+H"), w!("Show overlay\tCtrl+Alt+H")),
+            (true, false) => tr(w!("Ẩn bảng"), w!("Hide overlay")),
+            (false, false) => tr(w!("Hiện bảng"), w!("Show overlay")),
         };
         AppendMenuW(popup, MF_STRING, HIDE, toggle);
-        AppendMenuW(popup, MF_STRING, RESET, w!("Đưa về góc trên bên phải"));
+        AppendMenuW(
+            popup,
+            MF_STRING,
+            RESET,
+            tr(w!("Đưa về góc trên bên phải"), w!("Move to top right")),
+        );
         AppendMenuW(popup, MF_SEPARATOR, 0, null());
-        AppendMenuW(popup, MF_STRING, QUIT, w!("Thoát"));
+        AppendMenuW(popup, MF_STRING, QUIT, tr(w!("Thoát"), w!("Exit")));
         let mut cursor = POINT::default();
         GetCursorPos(&mut cursor);
         SetForegroundWindow(hwnd);
@@ -462,14 +555,27 @@ impl Tray {
             hIcon: handle,
             ..Default::default()
         };
-        for (dst, ch) in data
-            .szTip
-            .iter_mut()
-            .zip("StatFin • Nhấp để mở ứng dụng, chuột phải để tùy chỉnh".encode_utf16())
-        {
+        Self::set_tip(&mut data);
+        Self(data)
+    }
+
+    fn set_tip(data: &mut NOTIFYICONDATAW) {
+        let tip = tr(
+            "StatFin • Nhấp để mở ứng dụng, chuột phải để tùy chỉnh",
+            "StatFin • Click to open, right-click for options",
+        );
+        data.szTip.fill(0);
+        for (dst, ch) in data.szTip.iter_mut().zip(tip.encode_utf16()) {
             *dst = ch;
         }
-        Self(data)
+    }
+
+    fn update_tip(&mut self) {
+        Self::set_tip(&mut self.0);
+        // SAFETY: the icon is registered and self owns its data.
+        unsafe {
+            Shell_NotifyIconW(NIM_MODIFY, &self.0);
+        }
     }
 
     fn register(&self) {
@@ -560,10 +666,11 @@ pub fn run() -> io::Result<()> {
         (hwnd, pos, stored.is_none())
     };
     let font = draw::load_font()?;
-    let tray = Tray::new(hwnd);
+    let mut tray = Tray::new(hwnd);
     tray.register();
     let latest = Latest::default();
     let mut visible = true;
+    let mut fullscreen = null_mut();
     let mut snapshot = None;
     let mut fields = load_fields();
     let mut zoom = load_zoom();
@@ -580,7 +687,14 @@ pub fn run() -> io::Result<()> {
     };
     apply_controls(hwnd, position);
     render(None, position.locked, fields, zoom)?;
-    position.place(hwnd, reset);
+    position.place(
+        hwnd,
+        if reset {
+            Placement::TopRight
+        } else {
+            Placement::Saved
+        },
+    );
     sample_in_background(hwnd, latest.clone());
 
     // SAFETY: all dispatch and window operations occur on the owning UI thread.
@@ -626,6 +740,11 @@ pub fn run() -> io::Result<()> {
             }
             update = true;
             match action {
+                LANG_VI | LANG_EN => {
+                    set_language(action == LANG_EN);
+                    tray.update_tip();
+                    continue;
+                }
                 OPEN => {
                     panel::show(panel);
                     continue;
@@ -663,7 +782,7 @@ pub fn run() -> io::Result<()> {
                         };
                         SetWindowPos(hwnd, HWND_TOPMOST, x, y, 0, 0, SWP_NOACTIVATE | SWP_NOSIZE);
                     }
-                    position.place(hwnd, false);
+                    position.place(hwnd, Placement::Current);
                     position.save();
                     if let Some(path) = zoom_file() {
                         let _ = std::fs::write(path, zoom.to_string());
@@ -680,7 +799,7 @@ pub fn run() -> io::Result<()> {
                         let _ = std::fs::write(path, fields.to_string());
                     }
                     render(snapshot.as_ref(), position.locked, fields, zoom)?;
-                    position.place(hwnd, false);
+                    position.place(hwnd, Placement::Current);
                     position.save();
                     continue;
                 }
@@ -689,6 +808,23 @@ pub fn run() -> io::Result<()> {
                     continue;
                 }
                 REFRESH => {
+                    let front = if visible {
+                        fullscreen_window(hwnd)
+                    } else {
+                        null_mut()
+                    };
+                    if !front.is_null() && front != fullscreen {
+                        SetWindowPos(
+                            hwnd,
+                            HWND_TOPMOST,
+                            0,
+                            0,
+                            0,
+                            0,
+                            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+                        );
+                    }
+                    fullscreen = front;
                     if let Ok(mut slot) = latest.lock()
                         && let Some(data) = slot.take()
                     {
@@ -701,6 +837,12 @@ pub fn run() -> io::Result<()> {
                     position.save();
                     continue;
                 }
+                TOP_RIGHT => {
+                    position.place(hwnd, Placement::TopRight);
+                    position.save();
+                    visible = true;
+                    ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+                }
                 LOCK | RESET => {
                     if action == RESET {
                         position.pinned = false;
@@ -712,13 +854,21 @@ pub fn run() -> io::Result<()> {
                         ShowWindow(hwnd, SW_SHOWNOACTIVATE);
                     }
                     if action == RESET {
-                        position.place(hwnd, true);
+                        position.place(hwnd, Placement::TopRight);
                     }
                     position.save();
                 }
+                DISPLAY_CHANGED => {
+                    render(snapshot.as_ref(), position.locked, fields, zoom)?;
+                    // Keep the saved desktop position across temporary game resolutions.
+                    let mut temporary = position;
+                    temporary.place(hwnd, Placement::Saved);
+                    fullscreen = null_mut();
+                    continue;
+                }
                 MOVED => {
                     render(snapshot.as_ref(), position.locked, fields, zoom)?;
-                    position.place(hwnd, false);
+                    position.place(hwnd, Placement::Current);
                     position.save();
                     continue;
                 }
@@ -731,7 +881,12 @@ pub fn run() -> io::Result<()> {
                     DestroyWindow(hwnd);
                     break;
                 }
-                FAILED => return Err(io::Error::other("Không thể khởi tạo bộ đọc thông số.")),
+                FAILED => {
+                    return Err(io::Error::other(tr(
+                        "Không thể khởi tạo bộ đọc thông số.",
+                        "Could not start the sensor reader.",
+                    )));
+                }
                 _ => continue,
             }
             if visible {

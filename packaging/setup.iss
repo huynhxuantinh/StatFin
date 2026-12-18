@@ -21,6 +21,7 @@ Name: "desktop"; Description: "Create a desktop shortcut"
 Name: "autostart"; Description: "Show the overlay when I sign in to Windows"
 
 [Files]
+Source: "fonts\*-OFL.txt"; DestDir: "{app}\licenses"; Flags: ignoreversion
 Source: "..\target\packaging\StatFin.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\target\packaging\StatFin-Sensors.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\target\packaging\wallpapers\*"; DestDir: "{app}\wallpapers"; Flags: recursesubdirs ignoreversion
