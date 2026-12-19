@@ -1,3 +1,4 @@
+use std::sync::atomic::{AtomicU16, Ordering};
 mod panel;
 
 const LANG_VI: usize = 16;
@@ -23,7 +24,8 @@ fn set_language(english: bool) {
 }
 
 use super::draw::{self, Frame};
-use hardware_monitor::{Monitor, Snapshot};
+use hardware_monitor::{GpuMode, GpuView, Monitor, Snapshot, fields::GPU};
+use std::sync::atomic::AtomicU8;
 use std::{
     io,
     path::PathBuf,
@@ -65,6 +67,11 @@ const RESET: usize = 9;
 const SHOW_ALL: usize = 11;
 const ZOOM_IN: usize = 12;
 const ZOOM_OUT: usize = 13;
+const DEFAULT_ZOOM: u32 = 75;
+const DEFAULT_FIELDS: u16 = {
+    use hardware_monitor::fields::*;
+    CPU_USAGE | CPU_TEMP | CPU_POWER | GPU_USAGE | GPU_TEMP | GPU_POWER | RAM
+};
 const ZOOMS: [u32; 10] = [50, 65, 75, 85, 100, 110, 125, 150, 175, 200];
 const FIRST_ZOOM: usize = 200;
 const LAST_ZOOM: usize = FIRST_ZOOM + ZOOMS.len() - 1;
@@ -77,7 +84,7 @@ fn load_zoom() -> u32 {
         .and_then(|p| std::fs::read_to_string(p).ok())
         .and_then(|s| s.trim().parse().ok())
         .filter(|v| ZOOMS.contains(v))
-        .unwrap_or(100)
+        .unwrap_or(DEFAULT_ZOOM)
 }
 fn next_zoom(current: u32, action: usize) -> u32 {
     match action {
@@ -103,12 +110,24 @@ fn load_fields() -> u16 {
         .and_then(|p| std::fs::read_to_string(p).ok())
         .and_then(|s| s.trim().parse().ok())
         .filter(|v| (1..=draw::ALL).contains(v))
-        .unwrap_or(draw::ALL)
+        .unwrap_or(DEFAULT_FIELDS)
 }
 
 fn toggle_field(mask: u16, index: usize) -> u16 {
     let new = mask ^ (1 << index);
     if new == 0 { mask } else { new }
+}
+const GPU_MODE: usize = 220;
+const GPU_LAST: usize = GPU_MODE + 3;
+fn gpu_file() -> Option<PathBuf> {
+    Some(settings_file()?.with_file_name("statfin-gpu.txt"))
+}
+fn load_gpu_mode() -> GpuMode {
+    gpu_file()
+        .and_then(|path| std::fs::read_to_string(path).ok())
+        .and_then(|s| s.trim().parse::<u8>().ok())
+        .map(GpuMode::from)
+        .unwrap_or_default()
 }
 const RECREATE_TRAY: usize = 10;
 static TASKBAR_CREATED: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
@@ -273,6 +292,14 @@ enum Placement {
 }
 
 impl Position {
+    // Placement::TopRight computes the coordinates after the overlay has its real size.
+    const FIRST_RUN: Self = Self {
+        x: 0,
+        y: 0,
+        locked: true,
+        pinned: false,
+    };
+
     fn parse(text: &str) -> Option<Self> {
         let mut fields = text.split_whitespace();
         let x: i32 = fields.next()?.parse().ok()?;
@@ -346,7 +373,23 @@ impl Position {
     }
 }
 
-// Only raise on entry into fullscreen. Never take focus or fight other overlays.
+// Look only for the foreground game above StatFin, ignoring unrelated overlays.
+// Bound the walk because the desktop can change while enumerating the Z order.
+fn covered_by(hwnd: HWND, front: HWND) -> bool {
+    let mut current = hwnd;
+    for _ in 0..64 {
+        // SAFETY: GetWindow returns null at the end or for a stale window handle.
+        current = unsafe { GetWindow(current, GW_HWNDPREV) };
+        if current.is_null() {
+            break;
+        }
+        if current == front {
+            return true;
+        }
+    }
+    false
+}
+
 fn fullscreen_window(hwnd: HWND) -> HWND {
     let mut rect = RECT::default();
     let mut info = MONITORINFO {
@@ -403,9 +446,10 @@ fn menu(
     pos: Position,
     visible: bool,
     keys: [bool; 3],
-    fields: u16,
+    selection: draw::Selection,
     zoom: u32,
 ) -> usize {
+    let fields = selection.enabled;
     // SAFETY: menu labels stay alive during each copy; the popup is destroyed
     // before returning, including when the user dismisses without a selection.
     unsafe {
@@ -422,13 +466,21 @@ fn menu(
         let items = CreatePopupMenu();
         if !items.is_null() {
             for (i, label) in draw::ITEMS.iter().enumerate() {
-                if matches!(i, 4 | 7 | 9) {
+                if selection.available & (1 << i) == 0 {
+                    continue;
+                }
+                if matches!(i, 4 | 7 | 12 | 14)
+                    || ((9..12).contains(&i)
+                        && selection.available & (0b111 << 9) & ((1 << i) - 1) == 0)
+                {
                     AppendMenuW(items, MF_SEPARATOR, 0, null());
                 }
-                let wide: Vec<_> = tr(*label, draw::ITEMS_EN[i])
-                    .encode_utf16()
-                    .chain([0])
-                    .collect();
+                let text = if matches!(i, 10 | 11) && selection.single_fan() {
+                    tr("Quạt (RPM)", "Fan (RPM)")
+                } else {
+                    tr(*label, draw::ITEMS_EN[i])
+                };
+                let wide: Vec<_> = text.encode_utf16().chain([0]).collect();
                 let mut flags = if fields & (1 << i) != 0 {
                     MF_CHECKED
                 } else {
@@ -596,22 +648,42 @@ impl Drop for Tray {
     }
 }
 
-type Latest = Arc<Mutex<Option<Snapshot>>>;
+type Latest = Arc<Mutex<Option<(u16, Snapshot)>>>;
 
-fn sample_in_background(hwnd: HWND, latest: Latest) {
+fn sample_in_background(
+    hwnd: HWND,
+    latest: Latest,
+    selected: Arc<AtomicU16>,
+    gpu_mode: Arc<AtomicU8>,
+) {
     let address = hwnd as usize;
     std::thread::spawn(move || {
         let hwnd = address as HWND;
-        let Ok(mut monitor) = Monitor::new() else {
+        let Ok(mut monitor) = Monitor::with_fields(selected.load(Ordering::Relaxed)) else {
             post(hwnd, FAILED);
             return;
         };
+        let (mut available, detected) = monitor.detect_hardware();
+        let mut view = GpuView::default();
+        view.masks[0] = available & GPU;
         loop {
-            let data = monitor.next_snapshot();
+            let data = monitor.next_selected(|| {
+                if let Ok((fans, mut cards)) = detected.try_recv() {
+                    available |= fans;
+                    cards.masks[0] |= available & GPU;
+                    view = cards;
+                }
+                view.select(gpu_mode.load(Ordering::Relaxed).into());
+                let supported = (available & !GPU) | view.active();
+                (
+                    draw::Selection::new(selected.load(Ordering::Relaxed), supported).enabled,
+                    view.clone(),
+                )
+            });
             let Ok(mut slot) = latest.lock() else {
                 return;
             };
-            *slot = Some(data);
+            *slot = Some(((available & !GPU) | data.view.active(), data));
             drop(slot);
             post(hwnd, REFRESH);
         }
@@ -645,7 +717,7 @@ pub fn run() -> io::Result<()> {
         let stored = settings_file()
             .and_then(|path| std::fs::read_to_string(path).ok())
             .and_then(|s| Position::parse(&s));
-        let pos = stored.unwrap_or_default();
+        let pos = stored.unwrap_or(Position::FIRST_RUN);
         let hwnd = CreateWindowExW(
             WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE,
             CLASS,
@@ -672,7 +744,8 @@ pub fn run() -> io::Result<()> {
     let mut visible = true;
     let mut fullscreen = null_mut();
     let mut snapshot = None;
-    let mut fields = load_fields();
+    let mut saved = load_fields();
+    let mut selection = draw::Selection::new(saved, draw::ALL & !hardware_monitor::fields::FANS);
     let mut zoom = load_zoom();
     // SAFETY: Windows owns this shared class icon for the module lifetime.
     let icon = unsafe { LoadIconW(GetModuleHandleW(null()), std::ptr::without_provenance(1)) };
@@ -686,7 +759,7 @@ pub fn run() -> io::Result<()> {
         )
     };
     apply_controls(hwnd, position);
-    render(None, position.locked, fields, zoom)?;
+    render(None, position.locked, selection, zoom)?;
     position.place(
         hwnd,
         if reset {
@@ -695,7 +768,9 @@ pub fn run() -> io::Result<()> {
             Placement::Saved
         },
     );
-    sample_in_background(hwnd, latest.clone());
+    let selected = Arc::new(AtomicU16::new(saved));
+    let gpu_mode = Arc::new(AtomicU8::new(load_gpu_mode() as u8));
+    sample_in_background(hwnd, latest.clone(), selected.clone(), gpu_mode.clone());
 
     // SAFETY: all dispatch and window operations occur on the owning UI thread.
     unsafe {
@@ -717,7 +792,7 @@ pub fn run() -> io::Result<()> {
                     panel,
                     &font,
                     snapshot.as_ref(),
-                    fields,
+                    selection,
                     zoom,
                     position,
                     (visible, keys),
@@ -736,7 +811,7 @@ pub fn run() -> io::Result<()> {
             }
             let mut action = msg.wParam;
             if action == MENU {
-                action = menu(hwnd, position, visible, keys, fields, zoom);
+                action = menu(hwnd, position, visible, keys, selection, zoom);
             }
             update = true;
             match action {
@@ -765,7 +840,7 @@ pub fn run() -> io::Result<()> {
                             &mut area,
                         ) != 0;
                     zoom = next;
-                    render(snapshot.as_ref(), position.locked, fields, zoom)?;
+                    render(snapshot.as_ref(), position.locked, selection, zoom)?;
                     let mut new = RECT::default();
                     if anchored && GetWindowRect(hwnd, &mut new) != 0 {
                         // Keep the nearest work-area edges fixed during zoom.
@@ -789,16 +864,48 @@ pub fn run() -> io::Result<()> {
                     }
                     continue;
                 }
-                FIRST_FIELD..=LAST_FIELD | SHOW_ALL => {
-                    fields = if action == SHOW_ALL {
-                        draw::ALL
-                    } else {
-                        toggle_field(fields, action - FIRST_FIELD)
+                GPU_MODE..=GPU_LAST => {
+                    let Some(s) = snapshot.as_mut() else {
+                        continue;
                     };
-                    if let Some(path) = fields_file() {
-                        let _ = std::fs::write(path, fields.to_string());
+                    if !s.view.dual() {
+                        continue;
                     }
-                    render(snapshot.as_ref(), position.locked, fields, zoom)?;
+                    let mode = (action - GPU_MODE) as u8;
+                    if s.view.mode as u8 == mode {
+                        continue;
+                    }
+                    gpu_mode.store(mode, Ordering::Relaxed);
+                    s.view.select(mode.into());
+                    s.gpu = Default::default();
+                    s.second = Default::default();
+                    selection =
+                        draw::Selection::new(saved, (selection.available & !GPU) | s.view.active());
+                    if let Some(path) = gpu_file() {
+                        let _ = std::fs::write(path, mode.to_string());
+                    }
+                    render(snapshot.as_ref(), position.locked, selection, zoom)?;
+                    position.place(hwnd, Placement::Current);
+                    continue;
+                }
+                FIRST_FIELD..=LAST_FIELD | SHOW_ALL => {
+                    let fields = if action == SHOW_ALL {
+                        selection.available
+                    } else {
+                        let index = action - FIRST_FIELD;
+                        if selection.available & (1 << index) == 0 {
+                            continue;
+                        }
+                        toggle_field(selection.enabled, index)
+                    };
+                    // Keep choices for hardware not present on this machine.
+                    saved = (saved & !selection.available) | fields;
+                    selection.enabled = fields;
+                    selected.store(saved, Ordering::Relaxed);
+                    if let Some(path) = fields_file() {
+                        let _ = std::fs::write(path, saved.to_string());
+                    }
+                    render(snapshot.as_ref(), position.locked, selection, zoom)?;
                     position.place(hwnd, Placement::Current);
                     position.save();
                     continue;
@@ -813,7 +920,7 @@ pub fn run() -> io::Result<()> {
                     } else {
                         null_mut()
                     };
-                    if !front.is_null() && front != fullscreen {
+                    if !front.is_null() && (front != fullscreen || covered_by(hwnd, front)) {
                         SetWindowPos(
                             hwnd,
                             HWND_TOPMOST,
@@ -826,9 +933,21 @@ pub fn run() -> io::Result<()> {
                     }
                     fullscreen = front;
                     if let Ok(mut slot) = latest.lock()
-                        && let Some(data) = slot.take()
+                        && let Some((available, data)) = slot.take()
+                        && (!data.view.dual()
+                            || data.view.mode as u8 == gpu_mode.load(Ordering::Relaxed))
                     {
+                        let resize = selection.available != available
+                            || snapshot
+                                .as_ref()
+                                .is_none_or(|s| s.view.mode != data.view.mode);
+                        selection = draw::Selection::new(saved, available);
                         snapshot = Some(data);
+                        if resize && visible {
+                            render(snapshot.as_ref(), position.locked, selection, zoom)?;
+                            position.place(hwnd, Placement::Current);
+                            continue;
+                        }
                     }
                 }
                 PIN => {
@@ -859,7 +978,7 @@ pub fn run() -> io::Result<()> {
                     position.save();
                 }
                 DISPLAY_CHANGED => {
-                    render(snapshot.as_ref(), position.locked, fields, zoom)?;
+                    render(snapshot.as_ref(), position.locked, selection, zoom)?;
                     // Keep the saved desktop position across temporary game resolutions.
                     let mut temporary = position;
                     temporary.place(hwnd, Placement::Saved);
@@ -867,13 +986,14 @@ pub fn run() -> io::Result<()> {
                     continue;
                 }
                 MOVED => {
-                    render(snapshot.as_ref(), position.locked, fields, zoom)?;
+                    render(snapshot.as_ref(), position.locked, selection, zoom)?;
                     position.place(hwnd, Placement::Current);
                     position.save();
                     continue;
                 }
                 HIDE => {
                     visible = !visible;
+                    fullscreen = null_mut();
                     ShowWindow(hwnd, if visible { SW_SHOWNOACTIVATE } else { SW_HIDE });
                 }
                 QUIT => {
@@ -890,7 +1010,7 @@ pub fn run() -> io::Result<()> {
                 _ => continue,
             }
             if visible {
-                render(snapshot.as_ref(), position.locked, fields, zoom)?;
+                render(snapshot.as_ref(), position.locked, selection, zoom)?;
             }
         }
     }
@@ -900,6 +1020,21 @@ pub fn run() -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn first_run_is_compact_and_click_through() {
+        use hardware_monitor::fields::*;
+        assert_eq!(DEFAULT_FIELDS.count_ones(), 7);
+        assert_eq!(draw::layout(DEFAULT_FIELDS).2, 94);
+        let cpu_only = draw::Selection::new(DEFAULT_FIELDS, !GPU);
+        assert_eq!(cpu_only.enabled, CPU_USAGE | CPU_TEMP | CPU_POWER | RAM);
+        assert!(ZOOMS.contains(&DEFAULT_ZOOM));
+        assert_eq!(next_zoom(DEFAULT_ZOOM, ZOOM_IN), 85);
+        let pos = Position::FIRST_RUN;
+        assert!(pos.locked && !pos.pinned);
+        let saved = Position::parse("40 50 false true").unwrap();
+        assert!(!saved.locked && saved.pinned);
+    }
+
     #[test]
     fn zoom_steps_stop_at_limits_and_allow_reset() {
         assert_eq!(next_zoom(50, ZOOM_OUT), 50);

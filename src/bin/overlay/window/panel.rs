@@ -942,15 +942,25 @@ impl Board {
     }
 }
 
+fn adapter_label(name: &str) -> String {
+    name.replace("NVIDIA GeForce ", "")
+        .replace(" Laptop GPU", "")
+        .replace("AMD ", "")
+        .replace("(TM)", "")
+        .replace("(R)", "")
+        .replace(" Graphics", "")
+}
 pub(super) fn update(
     hwnd: HWND,
     font: &FontVec,
     sample: Option<&Snapshot>,
-    fields: u16,
+    selection: draw::Selection,
     zoom: u32,
     pos: Position,
     controls: (bool, [bool; 3]),
 ) {
+    let fields = selection.enabled;
+    let available = selection.available;
     let (visible, keys) = controls;
     let locked = pos.locked;
     let mut r = RECT::default();
@@ -1046,7 +1056,7 @@ pub(super) fn update(
     ink.top = b.top;
     ink.offset = b.offset;
     if style {
-        appearance(&mut b, &mut ink, &theme, missing, sample);
+        appearance(&mut b, &mut ink, &theme, missing, sample, available);
     } else {
         b.rect([248, 40, 542, 72], 13, CARD);
         ink.fit(
@@ -1059,8 +1069,8 @@ pub(super) fn update(
         );
         ink.fit(
             tr(
-                "Chọn chỉ số để hiển thị trên bảng nổi",
-                "Choose which metrics appear on the overlay",
+                "Chỉ đo các chỉ số được chọn",
+                "Only selected metrics are measured",
             ),
             265,
             97,
@@ -1078,6 +1088,9 @@ pub(super) fn update(
         const SEP: u32 = 0x344050;
 
         let metrics = sample.map(draw::values);
+        let dual = sample.filter(|s| s.view.dual());
+        let both = dual.filter(|s| s.view.both());
+        let second = both.map(|s| draw::values_for(s, &s.second));
         let labels = [
             tr("Sử dụng", "Usage"),
             tr("Nhiệt độ", "Temperature"),
@@ -1089,11 +1102,29 @@ pub(super) fn update(
             "RAM",
             "VRAM",
         ];
-        let val = |i: usize| metrics.as_ref().map_or("…", |m| m[i].as_str());
-        for (row, (start, n)) in [(0, 4), (4, 3)].into_iter().enumerate() {
-            let y = 124 + row as i32 * 137;
+        let val = |i: usize| {
+            if fields & (1 << i) == 0 {
+                "—"
+            } else {
+                metrics.as_ref().map_or("…", |m| m[i].as_str())
+            }
+        };
+        use hardware_monitor::fields::{BATTERY, FANS, GPU, READ, VRAM};
+        let gpu = available & (GPU & !VRAM) != 0 || dual.is_some();
+        let vram = available & VRAM != 0;
+        let aux = (available & (BATTERY | FANS)).count_ones() as i32;
+        let extra = (if gpu { 0 } else { 116 } + if aux > 0 { 0 } else { 86 })
+            / (3 + i32::from(gpu) + i32::from(aux > 0));
+        let mut top = 124;
+        for (row, (start, n)) in [(0, 4), (4, 3)]
+            .into_iter()
+            .take(if gpu { 2 } else { 1 })
+            .enumerate()
+        {
+            let y = top + extra / 2;
             let accent = draw::COLORS[row];
-            b.rect([248, y, 542, 125], 13, CARD);
+            b.rect([248, top, 542, 106 + extra], 13, CARD);
+            top += 116 + extra;
             b.chip(265, y + 14, row == 1, accent);
             ink.text(
                 if row == 0 { "CPU" } else { "GPU" },
@@ -1109,69 +1140,127 @@ pub(super) fn update(
                     s.gpu.usage_percent.map(|p| p as f32)
                 }
             });
-            for j in 0..38 {
-                let lit = load.is_some_and(|v| v > 0. && j as f32 * 100. < v * 38.);
-                b.rect(
-                    [547 + 6 * j, y + 20, 4, 13],
-                    1,
-                    if lit { accent } else { 0x35404e },
+            if let Some(s) = dual.filter(|_| row == 1) {
+                let names = s.view.names.each_ref().map(|name| adapter_label(name));
+                let first = format!("1 · {}", names[0]);
+                let second = format!("2 · {}", names[1]);
+                segmented(
+                    &mut b,
+                    &mut ink,
+                    [358, y + 6, 422, 36],
+                    &[tr("Tự động", "Auto"), &first, &second, tr("Cả hai", "Both")],
+                    s.view.mode as usize,
+                    GPU_MODE,
                 );
+            } else {
+                for j in 0..38 {
+                    let lit = load.is_some_and(|v| v > 0. && j as f32 * 100. < v * 38.);
+                    b.rect(
+                        [547 + 6 * j, y + 20, 4, 13],
+                        1,
+                        if lit { accent } else { 0x35404e },
+                    );
+                }
             }
-            let width = 526 / n;
-            for col in 0..n {
-                let i = (start + col) as usize;
-                let x = 256 + col * width;
+            let items = (start..start + n).filter(|i| available & (1u16 << i) != 0);
+            let width = 526 / items.clone().count().max(1) as i32;
+            for (col, i) in items.enumerate() {
+                let x = 256 + col as i32 * width;
                 let active = fields & (1 << i) != 0;
                 b.area(
-                    [x, y + 48, width - 2, 68],
+                    [x, y + 40, width - 2, 62],
                     8,
                     FIRST_FIELD + i,
                     Hover::Surface,
                 );
                 if col != 0 {
-                    b.rect([x - 1, y + 56, 1, 50], 0, 0x343e4c);
+                    b.rect([x - 1, y + 48, 1, 50], 0, 0x343e4c);
                 }
-                b.check(x + 10, y + 56, active, accent);
+                b.check(x + 10, y + 48, active, accent);
                 ink.fit(
                     labels[i],
                     x + 30,
-                    y + 68,
+                    y + 60,
                     16.,
                     if active { MUTED } else { 0x929cac },
                     width - 38,
                 );
+                if row == 1
+                    && active
+                    && let (Some(s), Some(right)) = (both, &second)
+                {
+                    for (k, v) in [val(i), right[i].as_str()].into_iter().enumerate() {
+                        if s.view.masks[k] & (1 << i) == 0 {
+                            continue;
+                        }
+                        let base = y + if k == 0 { 79 } else { 98 };
+                        ink.fit(
+                            if k == 0 { "GPU1" } else { "GPU2" },
+                            x + 10,
+                            base,
+                            14.,
+                            draw::COLORS[if k == 0 { 1 } else { 6 }],
+                            46,
+                        );
+                        ink.fit(v, x + 60, base, 18., WHITE, width - 68);
+                    }
+                    continue;
+                }
                 ink.fit(
                     val(i),
                     x + 10,
-                    y + 99,
+                    y + 88,
                     23.,
                     if active { WHITE } else { 0x96a3b7 },
                     width - 18,
                 );
             }
         }
-        for j in 0..2 {
+        let y = top + extra / 2;
+        for j in 0..if vram { 2 } else { 1 } {
+            let width = if vram { 264 } else { 542 };
             let i = 7 + j;
             let x = 248 + j as i32 * 278;
             let active = fields & (1 << i) != 0;
             let color = draw::COLORS[2 + j];
-            b.button([x, 398, 264, 100], FIRST_FIELD + i, CARD);
-            b.check(x + 17, 416, active, color);
+            b.button([x, top, width, 82 + extra], FIRST_FIELD + i, CARD);
+            b.check(x + 17, y + 13, active, color);
             ink.fit(
                 labels[i],
                 x + 40,
-                429,
+                y + 26,
                 18.,
                 if active { color } else { MUTED },
                 210,
             );
+            if j == 1
+                && active
+                && let (Some(s), Some(right)) = (both, &second)
+            {
+                for (k, v) in [val(i), right[i].as_str()].into_iter().enumerate() {
+                    if s.view.masks[k] & VRAM == 0 {
+                        continue;
+                    }
+                    let base = y + 48 + k as i32 * 22;
+                    ink.fit(
+                        if k == 0 { "GPU1" } else { "GPU2" },
+                        x + 17,
+                        base,
+                        15.,
+                        draw::COLORS[if k == 0 { 1 } else { 6 }],
+                        46,
+                    );
+                    ink.fit(v, x + 72, base, 19., WHITE, width - 84);
+                }
+                continue;
+            }
             ink.fit(
                 val(i),
                 x + 17,
-                462,
+                y + 54,
                 24.,
                 if active { WHITE } else { MUTED },
-                230,
+                width - 34,
             );
             let mem = sample.and_then(|s| {
                 if j == 0 {
@@ -1182,42 +1271,99 @@ pub(super) fn update(
             });
             b.meter(
                 x + 17,
-                477,
-                230,
+                y + 66,
+                width - 34,
                 mem.map_or(0., |m| m.used as f32 / m.total as f32),
                 color,
             );
         }
-        for (j, label) in [
-            tr("Pin · Sạc / xả", "Battery power"),
-            tr("Quạt CPU", "CPU fan"),
-            tr("Quạt GPU", "GPU fan"),
+        top += 92 + extra;
+        if aux > 0 {
+            let y = top + extra / 2;
+            let labels = [
+                tr("Pin · Sạc / xả", "Battery power"),
+                tr("Quạt CPU", "CPU fan"),
+                tr("Quạt GPU", "GPU fan"),
+            ];
+            for (col, i) in (9..12).filter(|i| available & (1 << i) != 0).enumerate() {
+                let x = 248 + col as i32 * 554 / aux;
+                let width = 248 + (col as i32 + 1) * 554 / aux - 12 - x;
+                let label = if i != 9 && selection.single_fan() {
+                    tr("Quạt", "Fan")
+                } else {
+                    labels[i - 9]
+                };
+                let active = fields & (1 << i) != 0;
+                let color = [draw::COLORS[4], draw::COLORS[0], draw::COLORS[1]][i - 9];
+                b.button([x, top, width, 76 + extra], FIRST_FIELD + i, CARD);
+                b.check(x + 17, y + 13, active, color);
+                ink.fit(
+                    label,
+                    x + 40,
+                    y + 26,
+                    17.,
+                    if active { color } else { MUTED },
+                    width - 46,
+                );
+                ink.fit(
+                    val(i),
+                    x + 17,
+                    y + 58,
+                    22.,
+                    if active { WHITE } else { MUTED },
+                    width - 26,
+                );
+            }
+            top += 86 + extra;
+        }
+        let y = top + (610 - top - 76) / 2;
+        let ssd = available & READ != 0;
+        for (group, labels) in [
+            [
+                tr("SSD · Đọc", "SSD · Read"),
+                tr("SSD · Ghi", "SSD · Write"),
+            ],
+            [tr("Tải xuống", "Download"), tr("Tải lên", "Upload")],
         ]
         .into_iter()
         .enumerate()
         {
-            let i = 9 + j;
-            let x = 248 + j as i32 * 185;
-            let active = fields & (1 << i) != 0;
-            let color = [draw::COLORS[4], draw::COLORS[0], draw::COLORS[1]][j];
-            b.button([x, 510, 172, 100], FIRST_FIELD + i, CARD);
-            b.check(x + 17, 531, active, color);
-            ink.fit(
-                label,
-                x + 40,
-                544,
-                17.,
-                if active { color } else { MUTED },
-                126,
-            );
-            ink.fit(
-                val(i),
-                x + 17,
-                584,
-                22.,
-                if active { WHITE } else { MUTED },
-                146,
-            );
+            if group == 0 && !ssd {
+                continue;
+            }
+            let left = if ssd { 248 + group as i32 * 278 } else { 248 };
+            let width = if ssd { 132 } else { 271 };
+            let color = draw::COLORS[6 + group];
+            b.rect([left, top, width * 2, 610 - top], 12, CARD);
+            b.rect([left + width, y + 12, 1, 52], 0, 0x343e4c);
+            for (col, label) in labels.into_iter().enumerate() {
+                let i = 12 + group * 2 + col;
+                let x = left + col as i32 * width;
+                let active = fields & (1 << i) != 0;
+                b.area(
+                    [x + 2, top + 2, width - 4, 606 - top],
+                    8,
+                    FIRST_FIELD + i,
+                    Hover::Surface,
+                );
+                b.check(x + 12, y + 13, active, color);
+                ink.fit(
+                    label,
+                    x + 32,
+                    y + 26,
+                    16.,
+                    if active { color } else { MUTED },
+                    width - 38,
+                );
+                ink.fit(
+                    val(i),
+                    x + 12,
+                    y + 58,
+                    22.,
+                    if active { WHITE } else { MUTED },
+                    width - 22,
+                );
+            }
         }
         b.offset -= 10;
         ink.offset = b.offset;
@@ -1228,7 +1374,7 @@ pub(super) fn update(
             &format!(
                 "{} / {} {}",
                 fields.count_ones(),
-                draw::ITEMS.len(),
+                available.count_ones(),
                 tr("chỉ số", "metrics")
             ),
             -1128,
@@ -1266,14 +1412,14 @@ pub(super) fn update(
                 b.rect([x, y, 1, 1], 0, 0x303e4b);
             }
         }
-        let (_, pw, ph) = draw::layout(fields);
+        let (pw, ph) = draw::dimensions(fields, sample);
         let fit = (26400.0 / pw as f32).min(20800.0 / ph as f32);
         let preview = draw::render(
             font,
             sample,
             96,
             locked,
-            fields,
+            selection,
             (scale * fit.min(zoom as f32)).round().max(1.) as u32,
         );
         b.preview(&preview);
@@ -1393,6 +1539,7 @@ fn appearance(
     theme: &Theme,
     missing: bool,
     sample: Option<&Snapshot>,
+    available: u16,
 ) {
     let tab = STATE.with_borrow(|s| s.settings_tab);
 
@@ -1425,7 +1572,7 @@ fn appearance(
         SUBTAB,
     );
     if tab == 1 {
-        appearance_settings(b, ink, theme, sample);
+        appearance_settings(b, ink, theme, sample, available);
     } else {
         gallery(b, ink, theme, missing);
     }
@@ -1596,6 +1743,7 @@ fn appearance_settings(
     ink: &mut draw::Canvas<'_>,
     theme: &Theme,
     sample: Option<&Snapshot>,
+    available: u16,
 ) {
     // Live preview: the real background with miniature cards on top, so every
     // control on the right shows its effect here.
@@ -1631,11 +1779,21 @@ fn appearance_settings(
             },
         );
     }
-    for (j, (label, index)) in [("RAM", 7), ("VRAM", 8)].into_iter().enumerate() {
+    let count = if available & hardware_monitor::fields::VRAM != 0 {
+        2
+    } else {
+        1
+    };
+    let width = if count == 1 { 464 } else { 226 };
+    for (j, (label, index)) in [("RAM", 7), ("VRAM", 8)]
+        .into_iter()
+        .take(count)
+        .enumerate()
+    {
         let x = 264 + 238 * j as i32;
-        b.tint([x, 291, 226, 100], 10, CARD);
+        b.tint([x, 291, width, 100], 10, CARD);
         ink.text(label, x + 16, 319, 16., WHITE);
-        ink.fit(value(index), x + 16, 353, 19., WHITE, 194);
+        ink.fit(value(index), x + 16, 353, 19., WHITE, width - 32);
         let mem = sample.and_then(|s| {
             if j == 0 {
                 s.ram.as_ref()
@@ -1646,7 +1804,7 @@ fn appearance_settings(
         b.meter(
             x + 16,
             369,
-            194,
+            width - 32,
             mem.map_or(0., |m| m.used as f32 / m.total as f32),
             ACC,
         );

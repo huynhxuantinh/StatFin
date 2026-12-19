@@ -1,7 +1,7 @@
 [Setup]
 AppId=HardwareMonitor.Rust.Sensors
 AppName=StatFin Sensors
-AppVersion=0.4.0
+AppVersion=0.7.0
 PrivilegesRequired=admin
 ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible

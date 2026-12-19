@@ -1,6 +1,7 @@
 use std::fs::File;
-use std::io::{BufRead, BufReader};
+use std::io::{BufRead, BufReader, Write};
 use std::os::windows::io::FromRawHandle;
+use std::sync::mpsc::{SyncSender, sync_channel};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -11,7 +12,7 @@ use std::{
 };
 use windows::Win32::Foundation::ERROR_PIPE_CONNECTED;
 use windows::Win32::Foundation::{CloseHandle, WAIT_OBJECT_0};
-use windows::Win32::Storage::FileSystem::{FILE_FLAG_FIRST_PIPE_INSTANCE, PIPE_ACCESS_INBOUND};
+use windows::Win32::Storage::FileSystem::{FILE_FLAG_FIRST_PIPE_INSTANCE, PIPE_ACCESS_DUPLEX};
 use windows::Win32::System::Pipes::{
     ConnectNamedPipe, CreateNamedPipeW, PIPE_REJECT_REMOTE_CLIENTS,
 };
@@ -22,25 +23,60 @@ use windows::Win32::UI::Shell::{
 use windows::Win32::UI::WindowsAndMessaging::{SW_HIDE, SW_SHOWNORMAL};
 use windows::core::{GUID, HSTRING, PCWSTR, w};
 
-#[derive(Default)]
 pub(super) struct CpuSensors {
+    requests: SyncSender<u16>,
     latest: Arc<Mutex<Option<(Instant, Readings)>>>,
 }
 
 impl CpuSensors {
     pub(super) fn start() -> Self {
-        let sensor = Self::default();
+        Self::open(None, true)
+    }
+
+    pub(super) fn open(
+        probe: Option<(std::sync::mpsc::Sender<(u16, crate::GpuView)>, u16)>,
+        allow_install: bool,
+    ) -> Self {
+        let (requests, receiver) = sync_channel::<u16>(1);
+        let sensor = Self {
+            requests,
+            latest: Default::default(),
+        };
         if std::env::args_os().any(|arg| arg == "--no-cpu-temp") {
             return sensor;
         }
         let latest = Arc::clone(&sensor.latest);
-        // A UAC prompt or a stalled sensor must never block the other readings.
+        // Keep permission prompts and sensor IO off the sampling thread.
         thread::spawn(move || {
-            let Some(pipe) = connect() else { return };
-            for line in BufReader::new(pipe).lines().map_while(Result::ok) {
-                let value = Some((Instant::now(), parse_readings(&line)));
+            let Some(pipe) = connect(allow_install) else {
+                return;
+            };
+            let mut reader = BufReader::new(pipe);
+            let mut line = String::new();
+            // Probe both channels once, even if the saved selection hides one.
+            // The same connection then serves only the user's selected sensors.
+            let first = probe.as_ref().map(|(_, fields)| *fields);
+            let mut probe = probe;
+            for mask in first.into_iter().chain(receiver) {
+                line.clear();
+                if reader.get_mut().write_all(&mask.to_le_bytes()).is_err()
+                    || !matches!(reader.read_line(&mut line), Ok(1..))
+                {
+                    break;
+                }
+                let readings = parse_readings(&line);
+                if let Some((tx, mask)) = probe.take() {
+                    let mut names = line.trim_end_matches(['\r', '\n']).split('\t').skip(15);
+                    let view = crate::GpuView {
+                        names: std::array::from_fn(|_| names.next().unwrap_or_default().to_owned()),
+                        masks: [gpu_mask(readings.gpu), gpu_mask(readings.second)],
+                        ..Default::default()
+                    };
+                    let _ = tx.send((fan_mask(readings.laptop) & mask, view));
+                    continue;
+                }
                 if let Ok(mut current) = latest.lock() {
-                    *current = value;
+                    *current = Some((Instant::now(), readings));
                 }
             }
             if let Ok(mut current) = latest.lock() {
@@ -50,11 +86,44 @@ impl CpuSensors {
         sensor
     }
 
-    pub(super) fn read(&self) -> Readings {
-        fresh(
+    pub(super) fn read(&self, fields: u16) -> Readings {
+        use crate::fields::*;
+        let _ = self.requests.try_send(fields);
+        let mut values = fresh(
             self.latest.lock().ok().and_then(|slot| *slot),
             Instant::now(),
-        )
+        );
+        if fields & CPU_TEMP == 0 {
+            values.temperature_c = None;
+        }
+        if fields & CPU_POWER == 0 {
+            values.power_w = None;
+        }
+        if fields & BATTERY == 0 {
+            values.laptop.battery_w = None;
+        }
+        if fields & CPU_FAN == 0 {
+            values.laptop.cpu_rpm = None;
+        }
+        if fields & GPU_FAN == 0 {
+            values.laptop.gpu_rpm = None;
+        }
+        use crate::GpuSample;
+        let gpu = values.gpu;
+        values.gpu = GpuSample {
+            usage_percent: gpu.usage_percent.filter(|_| fields & GPU_USAGE != 0),
+            temperature_c: gpu.temperature_c.filter(|_| fields & GPU_TEMP != 0),
+            power_w: gpu.power_w.filter(|_| fields & GPU_POWER != 0),
+            vram: gpu.vram.filter(|_| fields & VRAM != 0),
+        };
+        let other = values.second;
+        values.second = GpuSample {
+            usage_percent: other.usage_percent.filter(|_| fields & (1 << 12) != 0),
+            temperature_c: other.temperature_c.filter(|_| fields & (1 << 13) != 0),
+            power_w: other.power_w.filter(|_| fields & (1 << 14) != 0),
+            vram: other.vram.filter(|_| fields & (1 << 15) != 0),
+        };
+        values
     }
 }
 
@@ -85,14 +154,14 @@ fn install_sensors(setup: &Path) -> bool {
 
 fn request(helper: &Path, id: &str) -> Option<i32> {
     Command::new(helper)
-        .args(["--request-v3", id])
+        .args(["--request-v6", id])
         .creation_flags(0x08000000)
         .status()
         .ok()?
         .code()
 }
 
-fn launch(exe: &Path, id: &str) -> Option<()> {
+fn launch(exe: &Path, id: &str, allow_install: bool) -> Option<()> {
     let setup = exe.with_file_name("StatFin-Sensors.exe");
     if setup.is_file() {
         let helper = PathBuf::from(std::env::var_os("ProgramFiles")?)
@@ -100,11 +169,15 @@ fn launch(exe: &Path, id: &str) -> Option<()> {
         if helper.is_file() {
             match request(&helper, id)? {
                 0 => return Some(()),
-                1 | 7 => (),      // v2 helper or missing task
+                1 | 7 => (),      // older helper or missing task
                 _ => return None, // respect a disabled task
             }
         }
-        return (install_sensors(&setup) && request(&helper, id) == Some(0)).then_some(());
+        return (allow_install && install_sensors(&setup) && request(&helper, id) == Some(0))
+            .then_some(());
+    }
+    if !allow_install {
+        return None;
     }
     // Local cargo builds have no installer.
     let folder = exe.parent()?.join("sensors");
@@ -120,18 +193,18 @@ fn launch(exe: &Path, id: &str) -> Option<()> {
     (result.0 as isize > 32).then_some(())
 }
 
-fn connect() -> Option<File> {
+fn connect(allow_install: bool) -> Option<File> {
     let exe = std::env::current_exe().ok()?;
     let id = format!("{:032x}", GUID::new().ok()?.to_u128());
     let name = HSTRING::from(format!(r"\\.\pipe\hwmon-{id}"));
-    // SAFETY: single local input pipe with a unique name and default security.
+    // SAFETY: single local duplex pipe with a unique name and default security.
     let handle = unsafe {
         CreateNamedPipeW(
             &name,
-            PIPE_ACCESS_INBOUND | FILE_FLAG_FIRST_PIPE_INSTANCE,
+            PIPE_ACCESS_DUPLEX | FILE_FLAG_FIRST_PIPE_INSTANCE,
             PIPE_REJECT_REMOTE_CLIENTS,
             1,
-            0,
+            4096,
             4096,
             0,
             None,
@@ -142,7 +215,7 @@ fn connect() -> Option<File> {
     }
     // SAFETY: the new handle is valid and ownership transfers to File exactly once.
     let pipe = unsafe { File::from_raw_handle(handle.0) };
-    launch(&exe, &id)?;
+    launch(&exe, &id, allow_install)?;
 
     // SAFETY: pipe keeps the synchronous handle live during connection.
     // The helper may have connected while ShellExecuteW was still returning.
@@ -163,9 +236,38 @@ pub(super) struct Readings {
     pub temperature_c: Option<f32>,
     pub power_w: Option<f32>,
     pub laptop: crate::LaptopSample,
+    pub gpu: crate::GpuSample,
+    pub second: crate::GpuSample,
+}
+
+fn fan_mask(sample: crate::LaptopSample) -> u16 {
+    use crate::fields::*;
+    (u16::from(sample.cpu_rpm.is_some()) * CPU_FAN)
+        | (u16::from(sample.gpu_rpm.is_some()) * GPU_FAN)
+}
+
+fn gpu_mask(gpu: crate::GpuSample) -> u16 {
+    use crate::fields::*;
+    let mut mask = 0;
+    if gpu.usage_percent.is_some() {
+        mask |= GPU_USAGE;
+    }
+    if gpu.temperature_c.is_some() {
+        mask |= GPU_TEMP;
+    }
+    if gpu.power_w.is_some() {
+        mask |= GPU_POWER;
+    }
+    if gpu.vram.is_some() {
+        mask |= VRAM;
+    }
+    mask
 }
 
 fn fan_rpm(value: &str) -> Option<u32> {
+    if let Some(raw) = value.strip_prefix("rpm:") {
+        return raw.parse().ok().filter(|n: &u32| *n <= 30000);
+    }
     let status = value.trim().parse::<u32>().ok()?;
     let speed = status & 0xffff;
     (status & 0x10000 != 0 && speed <= 200).then_some(speed * 100)
@@ -177,7 +279,28 @@ fn parse_readings(raw: &str) -> Readings {
         .split('\t')
         .chain(std::iter::repeat(""));
     let [temp, watts, battery, cpu, gpu] = std::array::from_fn(|_| fields.next().unwrap());
+    let mut adapter = || {
+        let [usage, heat, power, used, total] = std::array::from_fn(|_| fields.next().unwrap());
+        let number = |s: &str| s.parse::<f64>().ok().filter(|n| n.is_finite() && *n >= 0.);
+        let vram = number(used)
+            .zip(number(total))
+            .filter(|(u, t)| *t >= 1. && *t <= 1_048_576. && u <= t)
+            .map(|(u, t)| crate::MemorySample {
+                used: (u * 1048576.).round() as u64,
+                total: (t * 1048576.).round() as u64,
+            });
+        crate::GpuSample {
+            usage_percent: number(usage)
+                .filter(|n| *n <= 100.)
+                .map(|n| n.round() as u32),
+            temperature_c: parse_temperature(heat).map(|n| n.round() as u32),
+            power_w: number(power),
+            vram,
+        }
+    };
     Readings {
+        gpu: adapter(),
+        second: adapter(),
         laptop: crate::LaptopSample {
             battery_w: battery
                 .parse::<i32>()
@@ -206,6 +329,50 @@ fn fresh(reading: Option<(Instant, Readings)>, now: Instant) -> Readings {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fan_detection_keeps_zero_rpm_and_preserves_channel() {
+        use crate::fields::*;
+        for (raw, expected) in [
+            ("0\t0", 0),
+            ("65536\t0", CPU_FAN),
+            ("0\t65577", GPU_FAN),
+            ("65536\t65536", FANS),
+        ] {
+            assert_eq!(
+                fan_mask(parse_readings(&format!("--\t--\t--\t{raw}")).laptop),
+                expected
+            );
+        }
+    }
+
+    #[test]
+    fn independent_adapters_keep_their_own_memory() {
+        let r = parse_readings(
+            "--\t--\t\trpm:0\trpm:0\t82\t76\t70\t2048\t4096\t0\t\t\t32\t512\tRTX\tRadeon",
+        );
+        assert_eq!(r.gpu.usage_percent, Some(82));
+        assert_eq!(r.second.usage_percent, Some(0));
+        assert_eq!(r.second.power_w, None);
+        assert_eq!(r.gpu.vram.unwrap().total, 4096 << 20);
+        assert_eq!(r.second.vram.unwrap().total, 512 << 20);
+    }
+    #[test]
+    fn gpu_fallback_only_advertises_valid_values() {
+        use crate::fields::*;
+        let amd = parse_readings("--\t--\t\trpm:1397\trpm:0\t42.3\t\t\t128.5\t512");
+        assert_eq!(amd.laptop.cpu_rpm, Some(1397));
+        assert_eq!(amd.laptop.gpu_rpm, Some(0));
+        assert_eq!(gpu_mask(amd.gpu), GPU_USAGE | VRAM);
+        assert_eq!(amd.gpu.vram.unwrap().used, 134742016);
+        let intel = parse_readings("--\t--\t\t\t\t0\t51.6\t7.4\t\t");
+        assert_eq!(gpu_mask(intel.gpu), GPU_USAGE | GPU_TEMP | GPU_POWER);
+        assert_eq!(intel.gpu.temperature_c, Some(52));
+        assert_eq!(
+            gpu_mask(parse_readings("\t\t\t\t\t110\t-1\tNaN\t100\t50").gpu),
+            0
+        );
+    }
 
     #[test]
     fn laptop_readings_are_independent() {

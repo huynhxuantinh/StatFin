@@ -12,7 +12,7 @@ internal static class SensorTask
             dynamic service = Activator.CreateInstance(Type.GetTypeFromProgID("Schedule.Service", true)!)!;
             service.Connect();
             dynamic root = service.GetFolder(@"\");
-            if (args[0] is "--request" or "--request-v3")
+            if (args[0] is "--request-v6")
             {
                 if (!Guid.TryParseExact(args[1], "N", out var id))
                     return 1;

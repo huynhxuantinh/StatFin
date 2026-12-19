@@ -1,7 +1,7 @@
 [Setup]
 AppId=HardwareMonitor.Rust.Local
 AppName=StatFin
-AppVersion=0.5.3
+AppVersion=0.7.0
 DefaultDirName={code:DefaultFolder}
 PrivilegesRequired=lowest
 ArchitecturesAllowed=x64compatible

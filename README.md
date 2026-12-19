@@ -25,9 +25,15 @@ App lưu lựa chọn và đường dẫn ảnh trong `statfin-theme.txt` cạnh
 
 ## Cửa sổ chính và bảng nổi
 
-Khi chạy từ mã nguồn, mở `target\release\overlay.exe` để xem cửa sổ StatFin trên thanh tác vụ. Các ô cập nhật mỗi giây. Nhấp vào từng ô để chọn thông số hiện trên bảng nổi. Dấu tích cho biết chỉ số đang bật. Bên phải là bản xem trước, tự thu nhỏ nếu bảng vượt quá khung. Các thanh màu hiển thị mức sử dụng CPU, GPU, RAM và VRAM. Nút **Hiện tất cả** chọn lại cả 12 chỉ số.
+Lần đầu mở, bảng nổi nằm ở góc trên bên phải với kích thước 75%, bật bấm xuyên và chọn GPU tự động. Bảng hiển thị mức sử dụng, nhiệt độ và công suất của CPU và GPU cùng dung lượng RAM đang dùng trên tổng RAM. StatFin bỏ qua các mục không hỗ trợ và ưu tiên lựa chọn đã lưu. Nhấn **Ctrl + Alt + L** để tắt bấm xuyên khi muốn kéo bảng.
 
-**Pin · Sạc / xả** hiển thị công suất ròng tại pin. Dấu + là đang sạc, dấu - là đang xả, 0 W là pin nghỉ. Công suất này khác công suất đầu vào của bộ sạc. **Quạt CPU** và **Quạt GPU** dùng dữ liệu ASUS WMI trên máy tương thích. Dòng RPM hiển thị riêng từng quạt được chọn. Giá trị 0 là quạt dừng, còn -- là thiếu dữ liệu. Bản cập nhật từ 0.2 cần xác nhận một lần để nâng cấp phần cảm biến.
+Khi chạy từ mã nguồn, mở `target\release\overlay.exe` để xem cửa sổ StatFin trên thanh tác vụ. StatFin chỉ đo các chỉ số đã tích. Bỏ tích để ngừng đo từ lần cập nhật tiếp theo. Khi bật lại, một số chỉ số cần 1–2 giây để lấy mẫu mới. Nhiệt độ và công suất CPU dùng chung một lần cập nhật phần cứng. Windows có thể yêu cầu xác nhận một lần khi nâng cấp thành phần cảm biến. Dấu tích cho biết chỉ số đang bật. Bên phải là bản xem trước, tự thu nhỏ nếu bảng vượt quá khung. Các thanh màu hiển thị mức sử dụng CPU, GPU, RAM và VRAM. Nút **Hiện tất cả** chọn lại mọi chỉ số khả dụng (tối đa 16).
+
+Khi mở, StatFin kiểm tra pin, ổ SSD, GPU và các kênh quạt do máy cung cấp. Các mục không phát hiện được sẽ ẩn. Nếu chỉ đọc được một kênh quạt, mục này mang tên **Quạt**. Tốc độ 0 RPM vẫn được nhận diện. Việc kiểm tra quạt diễn ra một lần khi khởi động, sau đó chỉ các mục được tích mới được đo định kỳ. Nếu tất cả mục đã lưu đều không khả dụng, bảng nổi tạm hiện RAM. Khởi động lại để nhận diện lại sau khi thay phần cứng.
+
+**SSD** hiển thị tốc độ đọc (R) và ghi (W) cộng dồn trên các phân vùng có ký tự ổ đĩa cố định mà Windows báo không có độ trễ tìm kiếm cơ học. **NET** hiển thị lưu lượng tải xuống (↓) và tải lên (↑) qua các bộ điều hợp mạng vật lý đang kết nối, bao gồm lưu lượng nội mạng. Các giá trị cập nhật mỗi giây, tự đổi đơn vị theo hệ thập phân (1 MB/s = 1.000.000 byte/giây). Dấu -- cho biết chưa có dữ liệu.
+
+**Pin · Sạc / xả** hiển thị công suất ròng tại pin. Dấu + là đang sạc, dấu - là đang xả, 0 W là pin nghỉ. Công suất này khác công suất đầu vào của bộ sạc. **Quạt CPU** và **Quạt GPU** ưu tiên ASUS WMI trên máy ASUS. Khi không có kênh tương ứng, StatFin tìm cảm biến RPM từ bo mạch chủ và GPU qua LibreHardwareMonitor. Khả năng đọc phụ thuộc từng mẫu máy, firmware và driver. Dòng RPM hiển thị riêng từng quạt được chọn. Giá trị 0 là quạt dừng, còn -- là thiếu dữ liệu. Bản 0.7.0 cần xác nhận một lần để nâng cấp phần cảm biến.
 
 Bấm **−** hoặc **+** để thu phóng bảng nổi. Nút **Đặt lại** đưa kích thước về 100%. Ba công tắc điều khiển hiển thị, khóa vị trí và bấm xuyên. Nút **Góc trên phải** hiện bảng ở góc trên bên phải màn hình chính, giữ nguyên khóa vị trí và bấm xuyên. Nút **Đặt lại vị trí** đưa bảng về cùng góc và tắt cả hai tùy chọn.
 
@@ -36,7 +42,7 @@ Nút **×** hoặc **Ẩn xuống khay** chỉ ẩn cửa sổ chính. Nhấp bi
 | Thao tác | Cách dùng |
 |---|---|
 | Chọn chỉ số | Nhấp phải biểu tượng ở khay hệ thống hoặc bảng khi mở khóa → **Thông số hiển thị** → chọn từng mục. Chọn **Hiện tất cả** để khôi phục. |
-| Phóng to, thu nhỏ | Nhấp phải biểu tượng khay hệ thống → **Kích thước** → chọn 50% đến 200%. Khi mở khóa, giữ Ctrl và lăn chuột trên bảng. Mức 100% là mặc định. Lựa chọn lưu trong `overlay-zoom.txt`. |
+| Phóng to, thu nhỏ | Nhấp phải biểu tượng khay hệ thống → **Kích thước** → chọn 50% đến 200%. Khi mở khóa, giữ Ctrl và lăn chuột trên bảng. Mức ban đầu là 75%. Lựa chọn lưu trong `overlay-zoom.txt`. |
 | Đổi vị trí | Tắt **Khóa vị trí** và **Bấm xuyên**, sau đó giữ chuột trái trên bảng rồi kéo. |
 | Khóa vị trí | Nhấn Ctrl + Alt + P để bật hoặc tắt. Khi khóa, bảng vẫn nhận nhấp phải nếu bấm xuyên đang tắt. |
 | Bật hoặc tắt bấm xuyên | Nhấn `Ctrl + Alt + L`. Khi bật, nền biến mất và chuột thao tác với cửa sổ bên dưới. |
@@ -71,7 +77,9 @@ Trong lúc chờ, nếu từ chối UAC hoặc nếu không có dữ liệu hợ
 
 ## Các chỉ số khác
 
-GPU hiển thị mức tải, nhiệt độ và công suất của card NVIDIA đầu tiên (chỉ số 0). VRAM hiển thị lượng bộ nhớ đồ họa chuyên dụng đang dùng và tổng dung lượng. Ứng dụng đọc trực tiếp qua NVML của driver NVIDIA. Trên Windows, ứng dụng tìm `nvml.dll` trong thư mục `System32`. Nếu không đọc được chỉ số nào, ứng dụng hiện `--` ở vị trí đó và tiếp tục cập nhật các chỉ số còn lại. Nếu driver chưa hoạt động lúc mở ứng dụng, hãy mở lại sau khi driver sẵn sàng.
+Khi nhận diện được hai GPU, thẻ GPU trong **Tổng quan** có bốn lựa chọn. **Tự động** ưu tiên NVIDIA qua NVML, sau đó là GPU có nhiều bộ nhớ chuyên dụng nhất. Hai nút có tên card chọn từng GPU. **Cả hai** hiển thị riêng GPU1, GPU2, VRAM1 và VRAM2 theo các mục đã tích. StatFin lưu chế độ trong `statfin-gpu.txt` và dùng Tự động nếu máy chỉ có một GPU. Cảm biến không có trên GPU thứ hai sẽ được bỏ qua. Các nút quạt vẫn điều khiển cảm biến quạt của máy.
+
+StatFin dùng LibreHardwareMonitor cho GPU bổ sung và khi thiếu NVML. VRAM chỉ tính bộ nhớ dành riêng. Khi thiếu số đo tải trực tiếp, ứng dụng lấy mức tải cao nhất trong các bộ xử lý Direct3D. Khởi động lại ứng dụng sau khi cài driver mới.
 
 RAM đang dùng bằng lượng RAM Windows có thể sử dụng trừ lượng còn khả dụng. Phần dành riêng cho phần cứng chỉ tính vào dung lượng đã lắp. Khi Windows không báo dung lượng đã lắp, ứng dụng dùng tổng RAM hệ điều hành có thể sử dụng. Mỗi GB trên màn hình tương ứng 1.024³ byte.
 
