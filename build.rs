@@ -6,6 +6,7 @@ fn main() {
         "Program.cs",
         "SensorTask.cs",
         "LaptopSensors.cs",
+        "HardwareSensors.cs",
         "packages.lock.json",
     ] {
         println!("cargo:rerun-if-changed=sensors/{file}");

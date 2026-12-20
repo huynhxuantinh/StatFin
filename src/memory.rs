@@ -4,7 +4,7 @@ pub(crate) struct MemoryMonitor {
     installed: Option<u64>,
 }
 
-#[derive(Debug, PartialEq)]
+#[derive(Debug, PartialEq, Clone, Copy)]
 pub struct MemorySample {
     pub used: u64,
     pub total: u64,

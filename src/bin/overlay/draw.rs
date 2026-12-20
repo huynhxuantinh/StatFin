@@ -3,11 +3,13 @@ use hardware_monitor::{MemorySample, Snapshot};
 use std::{io, path::PathBuf};
 
 pub const WIDTH: i32 = 335;
-pub const HEIGHT: i32 = 172;
-const LABELS: [&str; 6] = ["CPU", "GPU", "RAM", "VRAM", "BAT", "RPM"];
-pub const COLORS: [u32; 6] = [0x70ddff, 0x75f2ad, 0xffd17d, 0xd4b2ff, 0x66ebc0, 0xffaa85];
+pub const HEIGHT: i32 = 224;
+const LABELS: [&str; 8] = ["CPU", "GPU", "RAM", "VRAM", "BAT", "RPM", "SSD", "NET"];
+pub const COLORS: [u32; 8] = [
+    0x70ddff, 0x75f2ad, 0xffd17d, 0xd4b2ff, 0x66ebc0, 0xffaa85, 0x8bbaff, 0xff97c8,
+];
 
-pub const ITEMS: [&str; 12] = [
+pub const ITEMS: [&str; 16] = [
     "CPU · Mức sử dụng (%)",
     "CPU · Nhiệt độ (°C)",
     "CPU · Xung nhịp (GHz)",
@@ -20,10 +22,51 @@ pub const ITEMS: [&str; 12] = [
     "Pin · Sạc / xả (W)",
     "Quạt CPU (RPM)",
     "Quạt GPU (RPM)",
+    "SSD · Đọc",
+    "SSD · Ghi",
+    "Mạng · Tải xuống",
+    "Mạng · Tải lên",
 ];
-pub const ALL: u16 = (1 << ITEMS.len()) - 1;
-const GROUPS: [std::ops::Range<usize>; 6] = [0..4, 4..7, 7..8, 8..9, 9..10, 10..12];
-const SPANS: [i32; 12] = [48, 60, 79, 71, 48, 60, 71, 140, 140, 124, 117, 117];
+pub const ITEMS_EN: [&str; ITEMS.len()] = [
+    "CPU · Usage (%)",
+    "CPU · Temperature (°C)",
+    "CPU · Clock speed (GHz)",
+    "CPU · Power (W)",
+    "GPU · Usage (%)",
+    "GPU · Temperature (°C)",
+    "GPU · Power (W)",
+    "RAM · Used / Total",
+    "VRAM · Used / Total",
+    "Battery · Charge / discharge (W)",
+    "CPU fan (RPM)",
+    "GPU fan (RPM)",
+    "SSD · Read",
+    "SSD · Write",
+    "Network · Download",
+    "Network · Upload",
+];
+pub const ALL: u16 = ((1u32 << ITEMS.len()) - 1) as u16;
+const GROUPS: [std::ops::Range<usize>; 8] = [0..4, 4..7, 7..8, 8..9, 9..10, 10..12, 12..14, 14..16];
+const SPANS: [i32; ITEMS.len()] = [
+    48, 60, 79, 71, 48, 60, 71, 140, 140, 124, 117, 117, 129, 129, 129, 129,
+];
+
+/// Placeholder that panel drawing code swaps for the selected accent color.
+/// It must differ from every real color, or that color would change with the accent.
+pub(crate) const ACCENT_TOKEN: u32 = 0x01fe02;
+/// Text and icons on an accent fill. Every accent is light, so this stays dark.
+pub(crate) const ON_ACCENT: u32 = 0x0b1a18;
+
+/// Darkens a color until its luma is at most `max`, for contrast on light surfaces.
+pub(crate) fn darken_to(color: u32, max: f32) -> u32 {
+    let [b, g, r, _] = color.to_le_bytes();
+    let luma = 0.299 * r as f32 + 0.587 * g as f32 + 0.114 * b as f32;
+    if luma <= max {
+        return color;
+    }
+    let channel = |v: u8| (v as f32 * max / luma).round() as u32;
+    channel(r) << 16 | channel(g) << 8 | channel(b)
+}
 
 fn memory(sample: Option<&MemorySample>) -> String {
     let Some(sample) = sample else {
@@ -33,7 +76,27 @@ fn memory(sample: Option<&MemorySample>) -> String {
     format!("{used} / {total} GB")
 }
 
-pub(crate) fn values(s: &Snapshot) -> [String; 12] {
+fn rate(value: Option<f64>) -> String {
+    let Some(mut n) = value.filter(|n| n.is_finite() && *n >= 0.) else {
+        return "--".into();
+    };
+    for unit in ["B/s", "KB/s", "MB/s", "GB/s", "TB/s"] {
+        if n < 999.5 || unit == "TB/s" {
+            return if unit == "B/s" || n >= 100. {
+                format!("{n:.0} {unit}")
+            } else {
+                format!("{n:.1} {unit}")
+            };
+        }
+        n /= 1000.;
+    }
+    unreachable!()
+}
+
+pub(crate) fn values(s: &Snapshot) -> [String; ITEMS.len()] {
+    values_for(s, &s.gpu)
+}
+pub(crate) fn values_for(s: &Snapshot, gpu: &hardware_monitor::GpuSample) -> [String; ITEMS.len()] {
     [
         s.cpu
             .usage_percent
@@ -47,17 +110,14 @@ pub(crate) fn values(s: &Snapshot) -> [String; 12] {
         s.cpu
             .power_w
             .map_or_else(|| "-- W".into(), |w| format!("{w:.1} W")),
-        s.gpu
-            .usage_percent
+        gpu.usage_percent
             .map_or_else(|| "--%".into(), |p| format!("{p}%")),
-        s.gpu
-            .temperature_c
+        gpu.temperature_c
             .map_or_else(|| "--°C".into(), |t| format!("{t}°C")),
-        s.gpu
-            .power_w
+        gpu.power_w
             .map_or_else(|| "-- W".into(), |w| format!("{w:.1} W")),
         memory(s.ram.as_ref()),
-        memory(s.gpu.vram.as_ref()),
+        memory(gpu.vram.as_ref()),
         match s.laptop.battery_w {
             Some(w) if w.abs() < 0.05 => "0 W".into(),
             Some(w) => format!("{w:+.1} W"),
@@ -69,10 +129,14 @@ pub(crate) fn values(s: &Snapshot) -> [String; 12] {
         s.laptop
             .gpu_rpm
             .map_or_else(|| "-- RPM".into(), |rpm| format!("{rpm} RPM")),
+        rate(s.throughput.disk_read),
+        rate(s.throughput.disk_write),
+        rate(s.throughput.download),
+        rate(s.throughput.upload),
     ]
 }
 
-pub(crate) fn layout(mask: u16) -> ([i32; 6], i32, i32) {
+pub(crate) fn layout(mask: u16) -> ([i32; 8], i32, i32) {
     let widths = GROUPS.map(|range| {
         range
             .filter(|i| mask & (1 << i) != 0)
@@ -101,16 +165,26 @@ pub fn load_font() -> io::Result<FontVec> {
     }
     Err(io::Error::new(
         io::ErrorKind::NotFound,
-        "Không tìm thấy phông chữ Windows",
+        super::window::tr("Không tìm thấy phông chữ Windows", "Windows font not found"),
     ))
 }
 
-fn load_named_font(name: &str) -> Option<FontVec> {
-    let dir =
-        PathBuf::from(std::env::var_os("SystemRoot").unwrap_or_else(|| r"C:\\Windows".into()))
-            .join("Fonts");
-    load_named_font_from(&dir, name)
+pub(crate) const FONT_NAMES: [&str; 3] = ["Be Vietnam Pro", "Manrope", "Nunito"];
+
+fn panel_font(index: usize) -> Option<&'static FontVec> {
+    use std::sync::OnceLock;
+    const FILES: [&[u8]; 3] = [
+        include_bytes!("../../../packaging/fonts/bevietnampro.ttf"),
+        include_bytes!("../../../packaging/fonts/manrope.ttf"),
+        include_bytes!("../../../packaging/fonts/nunito.ttf"),
+    ];
+    static CACHE: [OnceLock<Option<FontVec>>; 3] = [const { OnceLock::new() }; 3];
+    CACHE
+        .get(index)?
+        .get_or_init(|| FontVec::try_from_vec(FILES[index].to_vec()).ok())
+        .as_ref()
 }
+
 fn load_named_font_from(dir: &std::path::Path, name: &str) -> Option<FontVec> {
     let bytes = std::fs::read(dir.join(name)).ok()?;
     FontVec::try_from_vec(bytes).ok()
@@ -127,8 +201,9 @@ pub(crate) fn blend(dst: &mut u32, color: u32, alpha: u32) {
 }
 
 pub(crate) struct Canvas<'a> {
+    pub offset: i32,
+    pub top: i32,
     font: &'a FontVec,
-    alternate: Option<FontVec>,
     light: bool,
     accent: u32,
     scale: f32,
@@ -147,20 +222,28 @@ impl Canvas<'_> {
         accent: u32,
         index: usize,
     ) -> Canvas<'_> {
-        let alternate = match index {
-            1 => load_named_font("arialbd.ttf"),
-            2 => load_named_font("georgiab.ttf"),
-            _ => None,
-        };
         Canvas {
-            font,
-            alternate,
+            offset: 0,
+            top: 0,
+            font: panel_font(index).unwrap_or(font),
             light,
             accent,
             scale,
             width,
             height,
             ink: vec![0; (width * height) as usize],
+        }
+    }
+
+    pub(crate) fn clear_rect(&mut self, [x, y, w, h]: [i32; 4]) {
+        let px = |n: i32| (n as f32 * self.scale).round() as usize;
+        for row in self
+            .ink
+            .chunks_exact_mut(self.width as usize)
+            .take(px(y + h))
+            .skip(px(y))
+        {
+            row[px(x)..px(x + w).min(self.width as usize)].fill(0);
         }
     }
 
@@ -176,32 +259,68 @@ impl Canvas<'_> {
             pixels,
         }
     }
+    /// Width of `text` in logical (unscaled) pixels.
+    pub(crate) fn measure(&self, text: &str, size: f32) -> f32 {
+        let font = self.font;
+        let scaled = font.as_scaled(size);
+        text.chars()
+            .map(|ch| scaled.h_advance(scaled.glyph_id(ch)))
+            .sum()
+    }
+
+    fn size_within(&self, text: &str, size: f32, max: i32) -> f32 {
+        let width = self.measure(text, size);
+        if width > max as f32 {
+            size * max as f32 / width
+        } else {
+            size
+        }
+    }
+
+    /// Like `text`, but shrinks the text when it would be wider than `max`.
+    pub(crate) fn fit(
+        &mut self,
+        text: &str,
+        anchor: i32,
+        baseline: i32,
+        size: f32,
+        color: u32,
+        max: i32,
+    ) {
+        let size = self.size_within(text, size, max);
+        self.text(text, anchor, baseline, size, color);
+    }
+
+    /// Centers text inside logical bounds, shrinking it to keep side padding.
+    pub(crate) fn center(&mut self, text: &str, bounds: [i32; 4], size: f32, color: u32) {
+        let [x, y, w, h] = bounds;
+        let size = self.size_within(text, size, w - 12);
+        let left = x as f32 + (w as f32 - self.measure(text, size)) / 2.;
+        let baseline = y as f32 + h as f32 / 2. + size * 0.28;
+        self.text_at(text, left, baseline, size, color);
+    }
+
     // A negative anchor right-aligns a value so changing digits do not shift columns.
     pub(crate) fn text(&mut self, text: &str, anchor: i32, baseline: i32, size: f32, color: u32) {
-        let font = self.alternate.as_ref().unwrap_or(self.font);
-        let color = if self.light {
-            match color {
-                0xf1f5fb | 0xf7faff => 0x202733,
-                0xc0cbda => 0x586273,
-                0xa4b2c6 => 0x586273,
-                0x65ebc0 => self.accent,
-                0x092c25 => 0xf8fafc,
-                _ => color,
-            }
-        } else if color == 0x65ebc0 {
-            self.accent
-        } else {
-            color
+        let mut left = anchor.unsigned_abs() as f32;
+        if anchor < 0 {
+            left -= self.measure(text, size);
+        }
+        self.text_at(text, left, baseline as f32, size, color);
+    }
+
+    fn text_at(&mut self, text: &str, left: f32, baseline: f32, size: f32, color: u32) {
+        let font = self.font;
+        let color = match color {
+            ACCENT_TOKEN if self.light => darken_to(self.accent, 100.),
+            ACCENT_TOKEN => self.accent,
+            0xf1f5fb | 0xf7faff | 0xc0cbda | 0x929cac | 0x96a3b7 if self.light => 0x000000,
+            c if self.light && COLORS.contains(&c) => darken_to(c, 100.),
+            c => c,
         };
         let scaled = font.as_scaled(size * self.scale);
-        let mut x = anchor.unsigned_abs() as f32 * self.scale;
-        if anchor < 0 {
-            x -= text
-                .chars()
-                .map(|ch| scaled.h_advance(scaled.glyph_id(ch)))
-                .sum::<f32>();
-        }
-        let y = (baseline as f32 * self.scale).round();
+        let mut x = (left + self.offset as f32) * self.scale;
+        let y = ((baseline + self.top as f32) * self.scale).round();
         for ch in text.chars() {
             let mut glyph = scaled.scaled_glyph(ch);
             glyph.position = point(x, y);
@@ -214,8 +333,13 @@ impl Canvas<'_> {
                 let px = bounds.min.x as i32 + dx as i32;
                 let py = bounds.min.y as i32 + dy as i32;
                 if (0..self.width).contains(&px) && (0..self.height).contains(&py) {
-                    self.ink[(py * self.width + px) as usize] =
-                        ((coverage * 255.0).round() as u32) << 24 | color;
+                    // Glyph bounding boxes overlap. Keep the stronger coverage so one
+                    // glyph's empty pixels do not erase the edge of its neighbor.
+                    let dst = &mut self.ink[(py * self.width + px) as usize];
+                    let alpha = (coverage * 255.0).round() as u32;
+                    if alpha > *dst >> 24 {
+                        *dst = alpha << 24 | color;
+                    }
                 }
             });
         }
@@ -278,21 +402,62 @@ impl Canvas<'_> {
     }
 }
 
+#[derive(Clone, Copy)]
+pub struct Selection {
+    pub enabled: u16,
+    pub available: u16,
+}
+
+impl Selection {
+    pub fn new(saved: u16, available: u16) -> Self {
+        let enabled = saved & available;
+        Self {
+            enabled: if enabled == 0 {
+                hardware_monitor::fields::RAM
+            } else {
+                enabled
+            },
+            available,
+        }
+    }
+    pub fn single_fan(self) -> bool {
+        (self.available & hardware_monitor::fields::FANS).count_ones() == 1
+    }
+}
+
+pub(crate) fn dimensions(mask: u16, sample: Option<&Snapshot>) -> (i32, i32) {
+    let (_, w, mut h) = layout(mask);
+    if let Some(s) = sample.filter(|s| s.view.both()) {
+        for group in [1, 3] {
+            if s.view
+                .masks
+                .iter()
+                .all(|m| GROUPS[group].clone().any(|i| mask & m & (1 << i) != 0))
+            {
+                h += 26;
+            }
+        }
+    }
+    (w, h)
+}
+
 pub fn render(
     font: &FontVec,
     sample: Option<&Snapshot>,
     dpi: u32,
     locked: bool,
-    mask: u16,
+    selection: Selection,
     zoom: u32,
 ) -> Frame {
+    let mask = selection.enabled;
     let scale = dpi.clamp(96, 480) as f32 / 96.0 * (zoom as f32 / 100.0);
-    let (widths, logical_width, logical_height) = layout(mask);
+    let (logical_width, logical_height) = dimensions(mask, sample);
     let width = (logical_width as f32 * scale).round() as i32;
     let height = (logical_height as f32 * scale).round() as i32;
     let mut canvas = Canvas {
+        offset: 0,
+        top: 0,
         font,
-        alternate: None,
         light: false,
         accent: 0x65ebc0,
         scale,
@@ -301,46 +466,104 @@ pub fn render(
         ink: vec![0; (width * height) as usize],
     };
     let cells = sample.map(values);
+    let dual = sample.filter(|s| s.view.both());
+    let second = dual.map(|s| values_for(s, &s.second));
     let mut y = 27;
     for (row, group) in GROUPS.into_iter().enumerate() {
-        if widths[row] == 0 {
-            continue;
-        }
-        canvas.text(LABELS[row], 15, y, 19.0, COLORS[row]);
-        if let Some(cells) = &cells {
-            let mut x = 62;
-            for i in group.filter(|i| mask & (1 << i) != 0) {
-                x += SPANS[i];
-                if row == 5 {
-                    let label = if i == 10 { "CPU" } else { "GPU" };
-                    let rpm = cells[i].trim_end_matches(" RPM");
-                    canvas.text(
-                        &format!("{label}  {rpm}"),
-                        x - SPANS[i] + 16,
-                        y,
-                        21.0,
-                        0xf7faff,
-                    );
-                    continue;
-                }
-                let anchor = if row >= 2 { 78 } else { -x };
-                canvas.text(&cells[i], anchor, y, 21.0, 0xf7faff);
+        let pair = dual.filter(|_| matches!(row, 1 | 3));
+        for card in 0..if pair.is_some() { 2 } else { 1 } {
+            let mask = mask & pair.map_or(ALL, |s| s.view.masks[card]);
+            if !group.clone().any(|i| mask & (1 << i) != 0) {
+                continue;
             }
-        } else {
-            canvas.text("…", -110, y, 21.0, 0xf7faff);
+            let label = match (pair.is_some(), row, card) {
+                (true, 1, 0) => "GPU1",
+                (true, 1, 1) => "GPU2",
+                (true, 3, 0) => "VRAM1",
+                (true, 3, 1) => "VRAM2",
+                _ => LABELS[row],
+            };
+            canvas.fit(
+                label,
+                15,
+                y,
+                19.,
+                if card == 1 { COLORS[6] } else { COLORS[row] },
+                if row == 3 { 60 } else { 46 },
+            );
+            let cells = if card == 1 { &second } else { &cells };
+            if let Some(cells) = cells {
+                let mut x = 62;
+                for i in group.clone().filter(|i| mask & (1 << i) != 0) {
+                    x += SPANS[i];
+                    if i >= 12 {
+                        let prefix = ["R", "W", "↓", "↑"][i - 12];
+                        canvas.fit(
+                            &format!("{prefix}  {}", cells[i]),
+                            x - SPANS[i] + 8,
+                            y,
+                            20.,
+                            0xf7faff,
+                            SPANS[i] - 10,
+                        );
+                        continue;
+                    }
+                    if row == 5 {
+                        if selection.single_fan() {
+                            canvas.fit(&cells[i], 78, y, 21., 0xf7faff, SPANS[i] - 12);
+                            continue;
+                        }
+                        let label = if i == 10 { "CPU" } else { "GPU" };
+                        let rpm = cells[i].trim_end_matches(" RPM");
+                        canvas.text(
+                            &format!("{label}  {rpm}"),
+                            x - SPANS[i] + 16,
+                            y,
+                            21.0,
+                            0xf7faff,
+                        );
+                        continue;
+                    }
+                    let anchor = if row >= 2 { 78 } else { -x };
+                    canvas.text(&cells[i], anchor, y, 21.0, 0xf7faff);
+                }
+            } else {
+                canvas.text("…", -110, y, 21.0, 0xf7faff);
+            }
+            y += 26;
         }
-        y += 26;
     }
     canvas.finish(locked)
 }
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn bundled_fonts_cover_vietnamese_ui() {
+        for (index, name) in FONT_NAMES.iter().enumerate() {
+            let font = panel_font(index).unwrap();
+            for ch in "Độ đậm của thẻ • Nhiệt độ − 65°C …"
+                .chars()
+                .chain('ạ'..='ỹ')
+            {
+                assert_ne!(font.glyph_id(ch).0, 0, "{name}: {ch}");
+            }
+        }
+    }
+
     use super::*;
     use hardware_monitor::{CpuSample, GpuSample};
 
     fn snapshot() -> Snapshot {
         Snapshot {
+            view: Default::default(),
+            second: Default::default(),
+            throughput: hardware_monitor::Throughput {
+                disk_read: Some(1_500_000.),
+                disk_write: Some(0.),
+                download: Some(52300.),
+                upload: None,
+            },
             laptop: hardware_monitor::LaptopSample {
                 battery_w: Some(45.0),
                 cpu_rpm: Some(3200),
@@ -369,6 +592,37 @@ mod tests {
     }
 
     #[test]
+    fn hardware_limits_visibility_without_changing_preferences() {
+        use hardware_monitor::fields::*;
+        let saved = CPU_FAN | GPU_FAN | VRAM;
+        let one = Selection::new(saved, ALL & !GPU & !CPU_FAN);
+        assert_eq!(one.enabled, GPU_FAN);
+        assert!(one.single_fan());
+        let none = Selection::new(saved, ALL & !GPU & !FANS);
+        assert_eq!(none.enabled, RAM);
+        assert!(!none.single_fan());
+        let both = Selection::new(saved, ALL);
+        assert_eq!(both.enabled, saved);
+        assert!(!both.single_fan());
+    }
+
+    #[test]
+    fn dual_rows_only_render_supported_fields() {
+        use hardware_monitor::{GpuMode, fields::*};
+        let mut s = snapshot();
+        s.view.masks = [GPU, GPU_USAGE | VRAM];
+        s.view.select(GpuMode::Both);
+        assert_eq!(dimensions(ALL, Some(&s)).1, HEIGHT + 52);
+        assert_eq!(dimensions(GPU_TEMP, Some(&s)).1, 42);
+        assert_eq!(dimensions(GPU_USAGE, Some(&s)).1, 68);
+        s.view.select(GpuMode::Second);
+        assert_eq!(s.view.active(), GPU_USAGE | VRAM);
+        assert_eq!(dimensions(GPU_USAGE, Some(&s)).1, 42);
+        s.view.masks[1] = 0;
+        s.view.select(GpuMode::Both);
+        assert_eq!(s.view.mode, GpuMode::Auto);
+    }
+    #[test]
     fn renders_all_rows() {
         assert_eq!(
             values(&snapshot()),
@@ -384,7 +638,11 @@ mod tests {
                 "0.6 / 4 GB",
                 "+45.0 W",
                 "3200 RPM",
-                "2900 RPM"
+                "2900 RPM",
+                "1.5 MB/s",
+                "0 B/s",
+                "52.3 KB/s",
+                "--"
             ]
         );
     }
@@ -402,10 +660,10 @@ mod tests {
 
     #[test]
     fn compact_rows_match_selected_metrics() {
-        assert_eq!(layout(1 << 3), ([71, 0, 0, 0, 0, 0], 148, 42));
+        assert_eq!(layout(1 << 3), ([71, 0, 0, 0, 0, 0, 0, 0], 148, 42));
         assert_eq!(
             layout((1 << 1) | (1 << 6) | (1 << 8)),
-            ([60, 71, 0, 140, 0, 0], 217, 94)
+            ([60, 71, 0, 140, 0, 0, 0, 0], 217, 94)
         );
         assert_eq!(layout(ALL).1, WIDTH);
         assert_eq!(layout(ALL).2, HEIGHT);
@@ -415,12 +673,19 @@ mod tests {
     fn zoom_scales_both_dimensions_and_respects_dpi() {
         let font = load_font().unwrap();
         for (dpi, zoom, w, h) in [
-            (96, 50, 168, 86),
-            (96, 125, 419, 215),
-            (96, 200, 670, 344),
-            (192, 50, 335, 172),
+            (96, 50, 168, 112),
+            (96, 125, 419, 280),
+            (96, 200, 670, 448),
+            (192, 50, 335, 224),
         ] {
-            let frame = render(&font, Some(&snapshot()), dpi, true, ALL, zoom);
+            let frame = render(
+                &font,
+                Some(&snapshot()),
+                dpi,
+                true,
+                Selection::new(ALL, ALL),
+                zoom,
+            );
             assert_eq!((frame.width, frame.height), (w, h));
         }
     }
@@ -429,8 +694,22 @@ mod tests {
     fn transparent_background_in_locked_mode_across_dpi_settings() {
         let font = load_font().expect("Windows font");
         for dpi in [96, 120, 144, 192] {
-            let locked = render(&font, Some(&snapshot()), dpi, true, ALL, 100);
-            let edit = render(&font, Some(&snapshot()), dpi, false, ALL, 100);
+            let locked = render(
+                &font,
+                Some(&snapshot()),
+                dpi,
+                true,
+                Selection::new(ALL, ALL),
+                100,
+            );
+            let edit = render(
+                &font,
+                Some(&snapshot()),
+                dpi,
+                false,
+                Selection::new(ALL, ALL),
+                100,
+            );
             let (w, h) = (locked.width as usize, locked.height as usize);
             assert_eq!(w, (WIDTH as usize * dpi as usize + 48) / 96);
             assert_eq!(h, HEIGHT as usize * dpi as usize / 96);

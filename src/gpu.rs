@@ -1,11 +1,58 @@
+use crate::fields::*;
 use crate::memory::MemorySample;
 use nvml_wrapper::{Nvml, enum_wrappers::device::TemperatureSensor};
+
+#[derive(Clone, Default, Debug)]
+pub struct GpuView {
+    pub names: [String; 2],
+    pub masks: [u16; 2],
+    pub mode: GpuMode,
+}
+
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum GpuMode {
+    #[default]
+    Auto,
+    First,
+    Second,
+    Both,
+}
+impl From<u8> for GpuMode {
+    fn from(n: u8) -> Self {
+        match n {
+            1 => Self::First,
+            2 => Self::Second,
+            3 => Self::Both,
+            _ => Self::Auto,
+        }
+    }
+}
+
+impl GpuView {
+    pub fn dual(&self) -> bool {
+        self.masks.iter().all(|m| *m != 0)
+    }
+    pub fn select(&mut self, mode: GpuMode) {
+        self.mode = if self.dual() { mode } else { GpuMode::Auto };
+    }
+    pub fn active(&self) -> u16 {
+        match self.mode {
+            GpuMode::Second => self.masks[1],
+            GpuMode::Both => self.masks[0] | self.masks[1],
+            _ => self.masks[0],
+        }
+    }
+    pub fn both(&self) -> bool {
+        self.mode == GpuMode::Both
+    }
+}
 
 pub(crate) struct GpuMonitor {
     nvml: Option<Nvml>,
 }
 
-#[derive(Default)]
+#[derive(Default, Debug, Clone, Copy, PartialEq)]
 pub struct GpuSample {
     pub usage_percent: Option<u32>,
     pub temperature_c: Option<u32>,
@@ -18,7 +65,13 @@ impl GpuMonitor {
         Self { nvml: init_nvml() }
     }
 
-    pub fn sample(&self) -> GpuSample {
+    pub fn available(&self) -> bool {
+        self.nvml
+            .as_ref()
+            .is_some_and(|n| n.device_by_index(0).is_ok())
+    }
+
+    pub fn sample(&self, fields: u16) -> GpuSample {
         let Some(device) = self
             .nvml
             .as_ref()
@@ -29,13 +82,23 @@ impl GpuMonitor {
 
         // Read each sensor independently: some laptop drivers omit power readings.
         from_readings(
-            device.utilization_rates().ok().map(|rates| rates.gpu),
-            device.temperature(TemperatureSensor::Gpu).ok(),
-            device.power_usage().ok(),
-            device
-                .memory_info()
-                .ok()
-                .map(|info| (info.used, info.total)),
+            (fields & GPU_USAGE != 0)
+                .then(|| device.utilization_rates().ok().map(|rates| rates.gpu))
+                .flatten(),
+            (fields & GPU_TEMP != 0)
+                .then(|| device.temperature(TemperatureSensor::Gpu).ok())
+                .flatten(),
+            (fields & GPU_POWER != 0)
+                .then(|| device.power_usage().ok())
+                .flatten(),
+            (fields & VRAM != 0)
+                .then(|| {
+                    device
+                        .memory_info()
+                        .ok()
+                        .map(|info| (info.used, info.total))
+                })
+                .flatten(),
         )
     }
 }
@@ -116,7 +179,7 @@ mod tests {
 
     #[test]
     fn missing_driver_leaves_all_metrics_unavailable() {
-        let sample = GpuMonitor { nvml: None }.sample();
+        let sample = GpuMonitor { nvml: None }.sample(GPU);
         assert_eq!(sample.usage_percent, None);
         assert_eq!(sample.temperature_c, None);
         assert_eq!(sample.power_w, None);

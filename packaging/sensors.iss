@@ -1,7 +1,12 @@
 [Setup]
 AppId=HardwareMonitor.Rust.Sensors
 AppName=StatFin Sensors
-AppVersion=0.4.0
+AppVersion=0.7.1
+VersionInfoProductName=StatFin
+VersionInfoVersion=0.7.1.0
+VersionInfoTextVersion=0.7.1
+VersionInfoProductTextVersion=0.7.1
+InfoBeforeFile=install-info.txt
 PrivilegesRequired=admin
 ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible

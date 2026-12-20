@@ -143,6 +143,9 @@ mod tests {
     #[test]
     fn one_snapshot_keeps_all_four_lines_when_a_sensor_is_missing() {
         let snapshot = Snapshot {
+            view: Default::default(),
+            second: Default::default(),
+            throughput: Default::default(),
             laptop: Default::default(),
             cpu: CpuSample {
                 usage_percent: Some(8.0),
