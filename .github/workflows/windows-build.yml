@@ -1,0 +1,51 @@
+name: StatFin Windows build
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-2025
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+      - uses: actions/setup-dotnet@d4c94342e560b34958eacfc5d055d21461ed1c5d # v5.0.0
+        with:
+          dotnet-version: '10.0.x'
+      - name: Check Windows build tools
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          rustc --version
+          dotnet --version
+          if (!(Get-Command ISCC.exe -ErrorAction SilentlyContinue)) {
+            $compiler = Get-ChildItem "${env:ProgramFiles(x86)}\Inno Setup *\ISCC.exe" |
+              Sort-Object FullName -Descending | Select-Object -First 1
+            if (!$compiler) { throw 'Inno Setup compiler missing on runner' }
+            $compiler.DirectoryName >> $env:GITHUB_PATH
+          }
+      - name: Test release configuration
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          cargo fmt --check
+          cargo clippy --release --locked --all-targets -- -D warnings
+          cargo test --release --locked
+      - name: Build unsigned installers and verify metadata
+        run: ./tools/package.ps1
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
+        with:
+          name: statfin-unsigned-x64
+          if-no-files-found: error
+          path: |
+            target/packaging/StatFin.exe
+            target/packaging/sensors/CpuTemperature.exe
+            target/packaging/sensors/CpuTemperature.dll
+            target/packaging/StatFin-Sensors.exe
+            target/packaging/StatFin-Setup-x64.exe
+            target/packaging/SHA256SUMS

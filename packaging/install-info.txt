@@ -1,0 +1,7 @@
+StatFin for Windows x64
+
+StatFin displays local hardware statistics. It does not send your readings to the developer. The main installer offers a desktop shortcut and startup at sign-in. You can deselect either option.
+
+To read protected sensors, StatFin can request administrator approval to install StatFin Sensors in Program Files\Hardware Monitor Sensors and register the on-demand Windows task "Hardware Monitor - CPU" for your account. It runs with elevated privileges when requested. Some readings require a compatible driver such as PawnIO. This installer does not install PawnIO.
+
+To remove both components, exit StatFin and uninstall StatFin and StatFin Sensors from Windows Settings > Apps > Installed apps using the account that installed them.

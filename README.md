@@ -2,17 +2,35 @@
 
 Performance at a glance
 
-Ứng dụng Rust cho Windows để theo dõi CPU, GPU, RAM và VRAM.
+[**Tải StatFin v0.7.1 Beta cho Windows x64**](https://github.com/huynhxuantinh/StatFin/releases/download/v0.7.1/StatFin-Setup-x64.exe) · [Ghi chú phát hành và SHA-256](https://github.com/huynhxuantinh/StatFin/releases/tag/v0.7.1)
+
+> Bộ cài chưa ký số. Smart App Control có thể chặn ứng dụng.
+
+StatFin hiển thị các chỉ số bạn chọn trên bảng nổi và chỉ đo những mục đang bật. Theo dõi CPU, GPU, RAM, VRAM, tốc độ ổ đĩa và mạng. Trên máy có cảm biến tương thích, bạn còn có thể xem công suất, nhiệt độ, tốc độ quạt và mức sạc hoặc xả pin.
+
+![Tổng quan StatFin với lựa chọn GPU và bản xem trước bảng nổi](docs/images/overview.png)
+
+<details>
+<summary>Xem cách tùy chỉnh màu sắc, phông chữ và hình nền</summary>
+
+![Tùy chỉnh giao diện StatFin](docs/images/appearance.png)
+
+</details>
+
+
+[Code signing policy](CODE_SIGNING.md) · [Quyền riêng tư](PRIVACY.md) · [Giấy phép MIT](LICENSE) · [Thành phần bên thứ ba](THIRD-PARTY-NOTICES.md)
 
 ## Bản cài đặt cho Windows x64
 
-Chạy `StatFin-Setup-x64.exe`. Trên máy này, bản cài đặt nằm ở `D:\Rust\apps\HardwareMonitor`. Mở **StatFin** từ Desktop hoặc Start. Khi đăng nhập, lối tắt Startup chạy `StatFin.exe --startup`, chỉ hiện bảng nổi và biểu tượng khay. Cửa sổ chính mở khi nhấp vào biểu tượng hoặc mở lại app. Để tắt tự chạy, mở `shell:startup` bằng Win + R rồi bỏ lối tắt StatFin. Gỡ ứng dụng từ mục ứng dụng đã cài của Windows.
+Bộ cài hiện chưa có chữ ký số. Windows có thể chặn file khi không xác minh được nhà phát hành. Xem [Code signing policy](CODE_SIGNING.md).
+
+Chạy `StatFin-Setup-x64.exe`. Mở **StatFin** từ Desktop hoặc Start. Khi đăng nhập, lối tắt Startup chạy `StatFin.exe --startup`, chỉ hiện bảng nổi và biểu tượng khay. Cửa sổ chính mở khi nhấp vào biểu tượng hoặc mở lại app. Để tắt tự chạy, mở `shell:startup` bằng Win + R rồi bỏ lối tắt StatFin. Gỡ ứng dụng từ mục ứng dụng đã cài của Windows.
 
 Trên máy Windows x64 khác, dùng bộ cài đầy đủ. Khi mở lần đầu bằng tài khoản thuộc nhóm quản trị viên, chọn **Yes** cho `StatFin-Sensors.exe`. Bộ cài này kèm .NET 10 và đặt phần cảm biến trong `Program Files\Hardware Monitor Sensors`. Tác vụ Windows gắn với tài khoản đang xác nhận trên máy đó. Dùng chính tài khoản này để chạy app. Nếu phải nhập thông tin của một tài khoản quản trị khác, app có thể không dùng được tác vụ đó. Máy cần driver PawnIO và cảm biến tương thích để đọc °C và W của CPU.
 
-Mỗi lần mở, app yêu cầu tác vụ **Hardware Monitor - CPU** đọc cảm biến. Nếu thiếu tác vụ hoặc thành phần cảm biến, app sẽ xin quyền thiết lập lại. Nếu tác vụ đã bị vô hiệu hóa, app giữ nguyên trạng thái đó. Để gỡ hoàn toàn, thoát app rồi gỡ cả **StatFin** và **Hardware Monitor Sensors** trong phần ứng dụng đã cài của Windows từ tài khoản đã thiết lập.
+Mỗi lần mở, app yêu cầu tác vụ **Hardware Monitor - CPU** đọc cảm biến. Nếu thiếu tác vụ hoặc thành phần cảm biến, app sẽ xin quyền thiết lập lại. Nếu tác vụ đã bị vô hiệu hóa, app giữ nguyên trạng thái đó. Để gỡ hoàn toàn, thoát app rồi gỡ cả **StatFin** và **StatFin Sensors** trong phần ứng dụng đã cài của Windows từ tài khoản đã thiết lập.
 
-Để tạo lại bộ cài, dùng PowerShell 7 chạy `.\tools\package.ps1` với Rust, Windows SDK, .NET SDK 10 và Inno Setup 7 (ISCC.exe trong PATH hoặc `target\packaging\inno`). Tệp xuất là `target\packaging\StatFin-Setup-x64.exe`.
+Để tạo lại bộ cài, dùng PowerShell 7 chạy `.\tools\package.ps1` với Rust, Windows SDK, .NET SDK 10 và Inno Setup 7 (ISCC.exe trong PATH hoặc `target\packaging\inno`). Tệp xuất là `target\packaging\StatFin-Setup-x64.exe`. File `SHA256SUMS` trong cùng thư mục ghi mã kiểm tra của năm tệp do StatFin tạo.
 
 ## Giao diện
 
@@ -33,7 +51,7 @@ Khi mở, StatFin kiểm tra pin, ổ SSD, GPU và các kênh quạt do máy cun
 
 **SSD** hiển thị tốc độ đọc (R) và ghi (W) cộng dồn trên các phân vùng có ký tự ổ đĩa cố định mà Windows báo không có độ trễ tìm kiếm cơ học. **NET** hiển thị lưu lượng tải xuống (↓) và tải lên (↑) qua các bộ điều hợp mạng vật lý đang kết nối, bao gồm lưu lượng nội mạng. Các giá trị cập nhật mỗi giây, tự đổi đơn vị theo hệ thập phân (1 MB/s = 1.000.000 byte/giây). Dấu -- cho biết chưa có dữ liệu.
 
-**Pin · Sạc / xả** hiển thị công suất ròng tại pin. Dấu + là đang sạc, dấu - là đang xả, 0 W là pin nghỉ. Công suất này khác công suất đầu vào của bộ sạc. **Quạt CPU** và **Quạt GPU** ưu tiên ASUS WMI trên máy ASUS. Khi không có kênh tương ứng, StatFin tìm cảm biến RPM từ bo mạch chủ và GPU qua LibreHardwareMonitor. Khả năng đọc phụ thuộc từng mẫu máy, firmware và driver. Dòng RPM hiển thị riêng từng quạt được chọn. Giá trị 0 là quạt dừng, còn -- là thiếu dữ liệu. Bản 0.7.0 cần xác nhận một lần để nâng cấp phần cảm biến.
+**Pin · Sạc / xả** hiển thị công suất ròng tại pin. Dấu + là đang sạc, dấu - là đang xả, 0 W là pin nghỉ. Công suất này khác công suất đầu vào của bộ sạc. **Quạt CPU** và **Quạt GPU** ưu tiên ASUS WMI trên máy ASUS. Khi không có kênh tương ứng, StatFin tìm cảm biến RPM từ bo mạch chủ và GPU qua LibreHardwareMonitor. Khả năng đọc phụ thuộc từng mẫu máy, firmware và driver. Dòng RPM hiển thị riêng từng quạt được chọn. Giá trị 0 là quạt dừng, còn -- là thiếu dữ liệu. Khi nâng cấp phần cảm biến, Windows có thể yêu cầu xác nhận lại.
 
 Bấm **−** hoặc **+** để thu phóng bảng nổi. Nút **Đặt lại** đưa kích thước về 100%. Ba công tắc điều khiển hiển thị, khóa vị trí và bấm xuyên. Nút **Góc trên phải** hiện bảng ở góc trên bên phải màn hình chính, giữ nguyên khóa vị trí và bấm xuyên. Nút **Đặt lại vị trí** đưa bảng về cùng góc và tắt cả hai tùy chọn.
 
@@ -88,7 +106,7 @@ Trên Windows, ứng dụng lấy tải CPU từ `sysinfo` và ước tính xung
 ## Chạy trong PowerShell
 
 ```powershell
-Set-Location D:\Rust\projects\hardware-monitor
+# Chạy trong thư mục gốc của dự án
 cargo run --release --bin overlay
 # Hoặc mở bản Terminal
 cargo run --release --bin hardware-monitor

@@ -1,7 +1,12 @@
 [Setup]
 AppId=HardwareMonitor.Rust.Local
 AppName=StatFin
-AppVersion=0.7.0
+AppVersion=0.7.1
+VersionInfoProductName=StatFin
+VersionInfoVersion=0.7.1.0
+VersionInfoTextVersion=0.7.1
+VersionInfoProductTextVersion=0.7.1
+InfoBeforeFile=install-info.txt
 DefaultDirName={code:DefaultFolder}
 PrivilegesRequired=lowest
 ArchitecturesAllowed=x64compatible
@@ -21,6 +26,9 @@ Name: "desktop"; Description: "Create a desktop shortcut"
 Name: "autostart"; Description: "Show the overlay when I sign in to Windows"
 
 [Files]
+Source: "..\LICENSE"; DestDir: "{app}\licenses"; DestName: "StatFin-MIT.txt"; Flags: ignoreversion
+Source: "..\PRIVACY.md"; DestDir: "{app}"; Flags: ignoreversion
+Source: "..\THIRD-PARTY-NOTICES.md"; DestDir: "{app}\licenses"; Flags: ignoreversion
 Source: "fonts\*-OFL.txt"; DestDir: "{app}\licenses"; Flags: ignoreversion
 Source: "..\target\packaging\StatFin.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\target\packaging\StatFin-Sensors.exe"; DestDir: "{app}"; Flags: ignoreversion
